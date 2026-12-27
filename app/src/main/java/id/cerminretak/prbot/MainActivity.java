@@ -11,7 +11,7 @@ public class MainActivity extends Activity {
  ProgressBar wdBar; Handler h=new Handler(Looper.getMainLooper());
  LinearLayout[] panels=new LinearLayout[4]; Button[] navBtns=new Button[4];
  Button[] speedBtns=new Button[4]; Button[] modeBtns=new Button[3];
- int speedIdx=1, modeIdx=0, curPanel=0, logFilter=0; LinearLayout logCards; TextView logSummary; Button[] logFilterBtns=new Button[3]; java.util.List<String[]> logEntries=new java.util.ArrayList<>(); boolean running=false, loadingSettings=false, dashBusy=false; long lastDash=0,lastLogLen=-1; TextView step1Status,step2Status; TextView[] statCards=new TextView[4]; TextView[] statCardsDash=new TextView[4];
+ int speedIdx=1, modeIdx=0, curPanel=0, logFilter=0; ScrollView scrollView; EditText logSearch; String logQuery=""; LinearLayout logCards; TextView logSummary; Button[] logFilterBtns=new Button[3]; java.util.List<String[]> logEntries=new java.util.ArrayList<>(); boolean running=false, loadingSettings=false, dashBusy=false; long lastDash=0,lastLogLen=-1; TextView step1Status,step2Status; TextView[] statCards=new TextView[4]; TextView[] statCardsDash=new TextView[4];
  String[] speedNames={"Kilat","Brutal","Cepat","Aman"};
  String[] modeNames={"Mix","Follow","Like"};
  int dp(int v){return (int)(v*getResources().getDisplayMetrics().density);}
@@ -61,7 +61,7 @@ public class MainActivity extends Activity {
   headerSub=tv("Dashboard • Setup • Log Live",14,0xFF94A3B8,false); head.addView(headerSub);
   statusView=tv("● BERHENTI",16,0xFF94A3B8,true); head.addView(statusView);
   root.addView(head);
-  ScrollView sv=new ScrollView(this);
+  ScrollView sv=new ScrollView(this);scrollView=sv;
   LinearLayout body=col(); body.setPadding(dp(20),dp(8),dp(20),dp(20));
   for(int i=0;i<4;i++){panels[i]=col();body.addView(panels[i]);}
   sv.addView(body);
@@ -111,6 +111,12 @@ public class MainActivity extends Activity {
   row1.addView(start1,new LinearLayout.LayoutParams(0,-2,1));
   row1.addView(stop1,new LinearLayout.LayoutParams(0,-2,1));d.addView(row1);
   start1.setOnClickListener(v->startBot());stop1.setOnClickListener(v->stopBot());
+  Button wd1=btn("Withdraw Sekarang (konfirmasi dulu)",0xFF334155);d.addView(wd1);
+  wd1.setOnClickListener(v->confirmWithdraw());
+  Button batt=btn("Izinkan jalan di background (battery)",0xFF1E3A5F);d.addView(batt);
+  batt.setOnClickListener(v->{try{Intent bi=new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+    android.net.Uri.parse("package:"+getPackageName()));startActivity(bi);}
+   catch(Exception e){toast("Buka Pengaturan > Baterai > pr.social Bot > Tidak dibatasi");}});
 
   LinearLayout lg=panels[1];
   lg.addView(tv("Aktivitas Bot",22,Color.WHITE,true));
@@ -133,10 +139,25 @@ public class MainActivity extends Activity {
   row2.addView(start2,new LinearLayout.LayoutParams(0,-2,1));
   row2.addView(stop2,new LinearLayout.LayoutParams(0,-2,1));lg.addView(row2);
   start2.setOnClickListener(v->startBot());stop2.setOnClickListener(v->stopBot());
-  Button wd=btn("Withdraw Sekarang",0xFF334155);lg.addView(wd);
-  wd.setOnClickListener(v->{toast("Cek saldo + withdraw…");
-   bg(()->{String r=py("withdraw_now",getFilesDir().getAbsolutePath());
-    h.post(()->{toast(r);refreshDash(true);});});});
+  Button wd=btn("Withdraw Sekarang (konfirmasi dulu)",0xFF334155);lg.addView(wd);
+  wd.setOnClickListener(v->confirmWithdraw());
+  logSearch=field("Cari di log (mis. follow / gagal / nama akun)",false);lg.addView(logSearch);
+  LinearLayout logTools=new LinearLayout(this);logTools.setOrientation(0);
+  Button ls=btn("Cari",0xFF1E3A5F);Button lc=btn("Salin log",0xFF334155);Button lx=btn("Bersihkan log",0xFF7F1D1D);
+  logTools.addView(ls,new LinearLayout.LayoutParams(0,-2,1));
+  logTools.addView(lc,new LinearLayout.LayoutParams(0,-2,1));
+  logTools.addView(lx,new LinearLayout.LayoutParams(0,-2,1));lg.addView(logTools);
+  ls.setOnClickListener(v->{logQuery=logSearch.getText().toString().toLowerCase();renderLogCards();});
+  lc.setOnClickListener(v->{StringBuilder sb=new StringBuilder();
+   for(String[] e:logEntries)sb.append("[").append(e[0]).append("] ").append(e[1]).append("\n");
+   ClipboardManager cm=(ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+   cm.setPrimaryClip(ClipData.newPlainText("log prbot",sb.toString()));
+   toast("Log disalin ("+logEntries.size()+" baris)");});
+  lx.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Bersihkan log?")
+   .setMessage("Log aktivitas di HP ini dihapus. Saldo/tugas di server tidak berubah.")
+   .setPositiveButton("Hapus",(dlg,w)->{try{new FileWriter(new File(getFilesDir(),"bot.log")).close();
+     logEntries.clear();lastLogLen=0;renderLogCards();toast("Log dibersihkan");}catch(Exception e){toast("Gagal: "+e.getMessage());}})
+   .setNegativeButton("Batal",null).show());
 
   LinearLayout pf=panels[2];
   pf.addView(tv("PROFIL AKUN TUMBAL",13,0xFF38BDF8,true));
@@ -148,19 +169,21 @@ public class MainActivity extends Activity {
   addP.setOnClickListener(v->{
    EditText in=field("Nama profil baru (mis. tumbak2)",false);
    new AlertDialog.Builder(this).setTitle("Tambah Profil").setView(in)
-    .setPositiveButton("Tambah",(dlg,w)->{String r=py("add_profile",
-      getFilesDir().getAbsolutePath(),in.getText().toString());
-      toast(r);refreshProfiles();refreshDash(true);showPanel(3);})
+    .setPositiveButton("Tambah",(dlg,w)->{String nm=in.getText().toString();
+      bg(()->{String r=py("add_profile",getFilesDir().getAbsolutePath(),nm);
+       h.post(()->{toast(r);refreshProfiles();});});})
     .setNegativeButton("Batal",null).show();});
   Button resetS=btn("Reset tanda SUSPEND (sesudah appeal berhasil)",0xFF7F1D1D);pf.addView(resetS);
-  resetS.setOnClickListener(v->{toast(py("reset_suspend",getFilesDir().getAbsolutePath()));
-   refreshProfiles();refreshDash(true);});
+  resetS.setOnClickListener(v->bg(()->{String r=py("reset_suspend",getFilesDir().getAbsolutePath(),"");
+   h.post(()->{toast(r);refreshProfiles();refreshDash(true);});}));
 
   LinearLayout st=panels[3];
   st.addView(tv("SETUP 2 LANGKAH TERPISAH",13,0xFF38BDF8,true));
   st.addView(tv("Tersimpan privat di HP ini. Kosongkan kolom = pakai config lama.",12,0xFF94A3B8,false));
   st.addView(tv("\nLANGKAH 1 — TOKEN PR.SOCIAL DULU",14,0xFF34D399,true));
   prToken=field("Token pr.social saja (tersembunyi)",true);st.addView(prToken);
+  Button eye1=btn("👁 Intip / sembunyikan token",0xFF334155);st.addView(eye1);
+  eye1.setOnClickListener(v->toggleEye(prToken));
   Button savePr=btn("SIMPAN TOKEN PR.SOCIAL",0xFF2563EB);st.addView(savePr);
   step1Status=tv("Belum disimpan di sesi ini",12,0xFF94A3B8,false);st.addView(step1Status);
   savePr.setOnClickListener(v->{step1Status.setText("Menyimpan token…");
@@ -170,6 +193,8 @@ public class MainActivity extends Activity {
   st.addView(tv("\nLANGKAH 2 — COOKIE INSTAGRAM",14,0xFF34D399,true));
   igUser=field("Username IG (tanpa @)",false);st.addView(igUser);
   igCookie=field("Cookie IG saja (tersembunyi)",true);st.addView(igCookie);
+  Button eye2=btn("👁 Intip / sembunyikan cookie",0xFF334155);st.addView(eye2);
+  eye2.setOnClickListener(v->toggleEye(igCookie));
   Button saveIg=btn("SIMPAN COOKIE IG",0xFF7C3AED);st.addView(saveIg);
   step2Status=tv("Belum disimpan di sesi ini",12,0xFF94A3B8,false);st.addView(step2Status);
   saveIg.setOnClickListener(v->{step2Status.setText("Menyimpan cookie…");
@@ -181,7 +206,7 @@ public class MainActivity extends Activity {
   save.setOnClickListener(v->{toast("Cek sesi…");
    bg(()->{String c=py("check_session",getFilesDir().getAbsolutePath());
     h.post(()->{toast(c);refreshDash(true);refreshProfiles();});});});
-  st.addView(tv("\nVersi 1.6 semua mode di Dashboard • update install menimpa, config tetap aman.",12,0xFF64748B,false));
+  st.addView(tv("\nVersi 1.7 audit fix semua tombol • mode di Dashboard • update install menimpa, config tetap aman.",12,0xFF64748B,false));
 
   CompoundButton.OnCheckedChangeListener tog=(v,on)->{if(!loadingSettings)saveSettings();};
   swBrutal.setOnCheckedChangeListener(tog);swTanpaLike.setOnCheckedChangeListener(tog);
@@ -194,7 +219,27 @@ public class MainActivity extends Activity {
  }
  void showPanel(int k){curPanel=k;for(int i=0;i<4;i++){panels[i].setVisibility(i==k?View.VISIBLE:View.GONE);
    navBtns[i].setTextColor(i==k?0xFF34D399:0xFF94A3B8);}
+  if(scrollView!=null)scrollView.post(()->scrollView.scrollTo(0,0));
+  syncRunning();
   if(k==2)refreshProfiles(); if(k==0)refreshDash(false); if(k==1)refreshLogNow();}
+ void toggleEye(EditText e){boolean hidden=(e.getInputType()&InputType.TYPE_TEXT_VARIATION_PASSWORD)!=0;
+  e.setInputType(InputType.TYPE_CLASS_TEXT|(hidden?InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD:InputType.TYPE_TEXT_VARIATION_PASSWORD));
+  e.setSelection(e.getText().length());}
+ void syncRunning(){running=BotService.isRunning();
+  statusView.setText(running?"● JALAN":"● BERHENTI");
+  statusView.setTextColor(running?0xFF34D399:0xFF94A3B8);}
+ protected void onResume(){super.onResume();syncRunning();}
+ protected void onSaveInstanceState(Bundle out){super.onSaveInstanceState(out);out.putInt("panel",curPanel);}
+ void confirmWithdraw(){toast("Cek metode withdraw…");
+  bg(()->{try{JSONObject o=new JSONObject(py("withdraw_info",getFilesDir().getAbsolutePath()));
+   String msg="Metode: "+o.optString("method")+"\nAlamat: "+o.optString("address")
+    +"\nAmbang: $"+o.optDouble("threshold")+"\nAuto-WD: "+(o.optBoolean("auto_wd")?"ON":"OFF (manual ini tidak menyalakannya permanen)")
+    +"\n\nKirim withdraw sekarang kalau saldo cukup?";
+   h.post(()->new AlertDialog.Builder(this).setTitle("Konfirmasi Withdraw").setMessage(msg)
+    .setPositiveButton("Kirim",(dlg,w)->bg(()->{String r=py("withdraw_now",getFilesDir().getAbsolutePath());
+      h.post(()->{toast(r);refreshDash(true);});}))
+    .setNegativeButton("Batal",null).show());
+  }catch(Exception e){h.post(()->toast("Gagal cek withdraw: "+e.getMessage()));}});}
  void loadSettings(){bg(()->{try{JSONObject o=new JSONObject(
    py("settings_json",getFilesDir().getAbsolutePath()));
   h.post(()->{loadingSettings=true;
@@ -207,19 +252,27 @@ public class MainActivity extends Activity {
    speedIdx=Math.max(0,Math.min(3,o.optInt("speed",1)));paintSeg(speedBtns,speedIdx);
    swPrOn.setChecked(o.optBoolean("pr_enabled",true));
    swIgOn.setChecked(o.optBoolean("ig_enabled",true));
+   if(igUser.getText().toString().isEmpty())igUser.setText(o.optString("username",""));
+   step1Status.setText(o.optBoolean("has_token")?"✓ Token pr.social tersimpan (profil "+o.optString("profile","utama")+")":"✗ Token pr.social belum diisi");
+   step2Status.setText(o.optBoolean("has_cookie")?"✓ Cookie IG tersimpan":"✗ Cookie IG belum diisi");
    loadingSettings=false;});}catch(Exception ignored){}});}
  void saveSettings(){String[] modes={"mix","follow","like"};
-  bg(()->py("save_settings",getFilesDir().getAbsolutePath(),swBrutal.isChecked(),
-   swTanpaLike.isChecked(),swManasin.isChecked(),swAutoWd.isChecked(),
-   modes[modeIdx],speedIdx,swPrOn.isChecked(),swIgOn.isChecked()));}
+  boolean b=swBrutal.isChecked(),t=swTanpaLike.isChecked(),m=swManasin.isChecked(),
+   a=swAutoWd.isChecked(),pr=swPrOn.isChecked(),ig=swIgOn.isChecked();
+  String mode=modes[modeIdx];int sp=speedIdx;
+  bg(()->py("save_settings",getFilesDir().getAbsolutePath(),b,t,m,a,mode,sp,pr,ig));}
  String saveSetup(){String r=py("setup_config",getFilesDir().getAbsolutePath(),
    igCookie.getText().toString(),prToken.getText().toString(),igUser.getText().toString());
   igCookie.setText("");prToken.setText("");return r;}
- void startBot(){if(running){toast("Bot sudah jalan, jangan dobel");return;}
+ void startBot(){syncRunning();if(running){toast("Bot sudah jalan, jangan dobel");return;}
   toast("Menyiapkan bot…");
   bg(()->{String msg=py("validate_config",getFilesDir().getAbsolutePath());
-   h.post(()->{if(msg.contains("belum diisi")||msg.startsWith("Gagal")){
-     toast("Setup belum lengkap, isi langkah 1+2 dulu");showPanel(3);return;}
+   String miss="";try{JSONArray a=new JSONObject(msg).optJSONArray("missing");
+    if(a!=null&&a.length()>0)miss=a.join("; ").replace("\"","");}catch(Exception e){miss=msg;}
+   final String missF=miss;
+   h.post(()->{if(!missF.isEmpty()){
+     toast("Belum bisa START: "+missF);statusView.setText("● BERHENTI — "+missF);
+     showPanel(missF.contains("NONAKTIF")?0:3);return;}
     saveSettings();
     int[][] jeda={{5,15},{15,30},{45,90},{120,240}};String[] modes={"mix","follow","like"};
     Intent i=new Intent(this,BotService.class);
@@ -231,11 +284,13 @@ public class MainActivity extends Activity {
     startForegroundService(i);running=true;
     statusView.setText("● JALAN");statusView.setTextColor(0xFF34D399);
     toast("Bot jalan di background");showPanel(1);});});}
- void stopBot(){running=false;statusView.setText("● BERHENTI");
-  statusView.setTextColor(0xFF94A3B8);toast("STOP diminta…");
+ void stopBot(){if(!BotService.isRunning()){syncRunning();toast("Bot memang sedang berhenti");return;}
+  statusView.setText("● BERHENTI… (menunggu tugas aktif dibatalkan bersih)");
+  statusView.setTextColor(0xFFFBBF24);toast("STOP diminta, tunggu konfirmasi…");
   bg(()->{String r=py("request_stop",getFilesDir().getAbsolutePath());
-   h.post(()->toast(r));});
-  stopService(new Intent(this,BotService.class));}
+   for(int i=0;i<60&&BotService.isRunning();i++){try{Thread.sleep(1000);}catch(Exception ignored){}}
+   h.post(()->{syncRunning();
+    toast(BotService.isRunning()?"Bot masih menyelesaikan tugas aktif, jangan START dobel":"Bot BERHENTI bersih ✓");});});}
  void refreshProfiles(){bg(()->{try{JSONObject o=new JSONObject(
    py("profiles_json",getFilesDir().getAbsolutePath()));
   JSONArray arr=o.optJSONArray("profiles");StringBuilder sb=new StringBuilder();
@@ -250,12 +305,33 @@ public class MainActivity extends Activity {
     if("switchbtn".equals(pf.getChildAt(i).getTag()))pf.removeViewAt(i);
    try{for(int i=0;i<arr.length();i++){JSONObject p=arr.getJSONObject(i);
     if(p.optBoolean("active"))continue;
-    Button b=btn("Pindah ke "+p.optString("name")+" ["+p.optString("status")+"]",0xFF1E3A5F);
-    b.setTag("switchbtn");final String nm=p.optString("name");
-    b.setOnClickListener(v->{if(running){toast("STOP bot dulu sebelum pindah profil");return;}
-     toast(py("switch_profile_bridge",getFilesDir().getAbsolutePath(),nm));
-     refreshProfiles();refreshDash(true);loadSettings();});
-    pf.addView(b);}}catch(Exception ignored){}});}catch(Exception e){
+    final String nm=p.optString("name");
+    Button b=btn("Pindah ke "+nm+" ["+p.optString("status")+"]",0xFF1E3A5F);
+    b.setTag("switchbtn");
+    b.setOnClickListener(v->{if(BotService.isRunning()){toast("STOP bot dulu sebelum pindah profil");return;}
+     bg(()->{String r=py("switch_profile_bridge",getFilesDir().getAbsolutePath(),nm);
+      h.post(()->{toast(r);refreshProfiles();refreshDash(true);loadSettings();});});});
+    pf.addView(b);
+    LinearLayout pr=new LinearLayout(this);pr.setOrientation(0);pr.setTag("switchbtn");
+    Button rn=btn("Ganti nama",0xFF334155);Button del=btn("Hapus",0xFF7F1D1D);Button rs=btn("Reset SUSPEND",0xFF7F1D1D);
+    pr.addView(rn,new LinearLayout.LayoutParams(0,-2,1));
+    pr.addView(del,new LinearLayout.LayoutParams(0,-2,1));
+    pr.addView(rs,new LinearLayout.LayoutParams(0,-2,1));pf.addView(pr);
+    rn.setOnClickListener(v->{EditText inp=field("Nama baru buat "+nm,false);
+     new AlertDialog.Builder(this).setTitle("Ganti nama profil").setView(inp)
+      .setPositiveButton("Simpan",(dlg,w)->bg(()->{String r=py("rename_profile",
+        getFilesDir().getAbsolutePath(),nm,inp.getText().toString());
+        h.post(()->{toast(r);refreshProfiles();});}))
+      .setNegativeButton("Batal",null).show();});
+    del.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Hapus profil "+nm+"?")
+     .setMessage("Config profil ini dihapus dari HP. Tidak bisa dibatalkan.")
+     .setPositiveButton("Hapus",(dlg,w)->bg(()->{String r=py("delete_profile",
+        getFilesDir().getAbsolutePath(),nm);
+        h.post(()->{toast(r);refreshProfiles();});}))
+     .setNegativeButton("Batal",null).show());
+    rs.setOnClickListener(v->bg(()->{String r=py("reset_suspend",getFilesDir().getAbsolutePath(),nm);
+     h.post(()->{toast(r);refreshProfiles();});}));
+    }}catch(Exception ignored){}});}catch(Exception e){
   h.post(()->profileView.setText("Profil gagal dimuat: "+e.getMessage()));}});}
  void loadDashCache(){try{SharedPreferences sp=getSharedPreferences("dash",0);
   String t=sp.getString("txt",null);if(t!=null){prView.setText(t);
@@ -320,8 +396,8 @@ public class MainActivity extends Activity {
   int ok=0,bad=0;for(String[] e:logEntries){int k=Integer.parseInt(e[2]);if(k==1)ok++;if(k==2)bad++;}
   logSummary.setText("✓ "+ok+" sukses    ✕ "+bad+" gagal    • "+logEntries.size()+" aktivitas");
   int shown=0;
-  for(int i=logEntries.size()-1;i>=0&&shown<60;i--){String[] e=logEntries.get(i);int k=Integer.parseInt(e[2]);
-   if(logFilter!=0&&k!=logFilter)continue;shown++;
+  for(int i=logEntries.size()-1;i>=0&&shown<120;i--){String[] e=logEntries.get(i);int k=Integer.parseInt(e[2]);
+   if(logFilter!=0&&k!=logFilter)continue;if(!logQuery.isEmpty()&&!e[1].toLowerCase().contains(logQuery))continue;shown++;
    LinearLayout card=new LinearLayout(this);card.setOrientation(0);
    card.setBackgroundColor(k==2?0xFF2A1218:k==1?0xFF0C2A1E:0xFF111C30);
    card.setPadding(dp(12),dp(10),dp(12),dp(10));
@@ -340,7 +416,7 @@ public class MainActivity extends Activity {
  void refreshLogNow(){try{File f=new File(getFilesDir(),"bot.log");
    if(f.exists()&&f.length()!=lastLogLen){lastLogLen=f.length();
     RandomAccessFile raf=new RandomAccessFile(f,"r");
-    long from=Math.max(0,raf.length()-16000);raf.seek(from);
+    long from=Math.max(0,raf.length()-64000);raf.seek(from);
     byte[] buf=new byte[(int)(raf.length()-from)];raf.readFully(buf);raf.close();
     String raw=new String(buf,StandardCharsets.UTF_8);
     logEntries.clear();

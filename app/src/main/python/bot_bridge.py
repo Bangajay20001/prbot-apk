@@ -73,22 +73,41 @@ def setup_pr(files_dir, pr_token):
     """Langkah 1: token pr.social saja, terpisah dari cookie IG."""
     cookie, token = _parse_paste("", pr_token)
     if not token:
+        bot=_bind(files_dir); bot._config_cache=None
+        if bot.load_config().get("PR_TOKEN") or bot.load_config().get("PR_COOKIE"):
+            return "Token pr.social lama tetap dipakai (kolom kosong)"
         return "Token pr.social kosong, tempel tokennya dulu"
+    if len(token) < 20:
+        return "Format token pr.social tidak valid (terlalu pendek), tidak disimpan"
     r = setup_config(files_dir, "", token, "")
     return "Token pr.social tersimpan. " + ("Lanjut langkah 2 cookie IG" if "kurang" in r else "Setup lengkap")
 
 def setup_ig(files_dir, ig_cookie, ig_username):
     """Langkah 2: cookie + username IG saja, terpisah dari token."""
     cookie, _ = _parse_paste(ig_cookie, "")
+    if cookie and "sessionid=" not in cookie:
+        return "Format cookie IG tidak valid (sessionid= tidak ada), tidak disimpan"
     if not cookie and not _clean(ig_username):
+        bot=_bind(files_dir); bot._config_cache=None
+        if bot.load_config().get("IG_COOKIE"):
+            return "Cookie IG lama tetap dipakai (kolom kosong)"
         return "Cookie IG kosong, tempel cookie-nya dulu"
     r = setup_config(files_dir, cookie, "", ig_username)
-    return "Cookie IG tersimpan. " + ("Masih kurang: " + r.split("kurang:")[-1].strip() if "kurang" in r else "Setup lengkap, tinggal CEK SESI / START")
+    what = "Cookie IG tersimpan. " if cookie else "Username IG tersimpan (cookie lama tetap). "
+    return what + ("Masih kurang: " + r.split("kurang:")[-1].strip() if "kurang" in r else "Setup lengkap, tinggal CEK SESI / START")
 
 def validate_config(files_dir):
     bot = _bind(files_dir)
     bot._config_cache = None
-    return json.dumps({"missing": _missing(bot.load_config())})
+    miss = _missing(bot.load_config())
+    st = bot.load_state()
+    if not st.get("pr_enabled", True):
+        miss.append("Token pr.social NONAKTIF (nyalakan toggle di Dashboard)")
+    if not st.get("ig_enabled", True):
+        miss.append("Cookie IG NONAKTIF (nyalakan toggle di Dashboard)")
+    if bot._suspended_info():
+        miss.append("Akun IG profil ini SUSPEND (pindah profil sehat)")
+    return json.dumps({"missing": miss})
 
 def dashboard_json(files_dir):
     bot = _bind(files_dir)
@@ -198,7 +217,9 @@ def run_bot(files_dir, jeda_min, jeda_max, mode,
         miss.append("Cookie IG NONAKTIF (nyalakan di dashboard)")
     if miss:
         print("ERROR setup belum lengkap: " + "; ".join(miss), flush=True)
+        _write_status(files_dir, "berhenti", "; ".join(miss))
         return 2
+    _write_status(files_dir, "jalan", "")
     os.chdir(files_dir)
     try:
         st = bot.load_state()
@@ -222,8 +243,11 @@ def run_bot(files_dir, jeda_min, jeda_max, mode,
     a.action_mode = mode
     a.istirahat_gagal = False
     try:
-        return bot.cmd_auto(a)
+        rc = bot.cmd_auto(a)
+        _write_status(files_dir, "berhenti", "selesai")
+        return rc
     except KeyboardInterrupt:
+        _write_status(files_dir, "berhenti", "STOP bersih")
         return 0
     except SystemExit as e:
         print(f"ERROR: {e}", flush=True)
@@ -231,6 +255,21 @@ def run_bot(files_dir, jeda_min, jeda_max, mode,
     except Exception:
         print(traceback.format_exc(), flush=True)
         return 1
+
+def _write_status(files_dir, state, detail=""):
+    try:
+        import datetime as _dt
+        (Path(files_dir)/"bot_status.json").write_text(json.dumps(
+            {"state": state, "detail": detail,
+             "at": _dt.datetime.now().strftime("%H:%M:%S")}))
+    except Exception:
+        pass
+
+def bot_status(files_dir):
+    try:
+        return (Path(files_dir)/"bot_status.json").read_text()
+    except Exception:
+        return json.dumps({"state":"berhenti","detail":"","at":""})
 
 # ---------- v1.3: semua tombol preview berfungsi ----------
 def request_stop(files_dir):
@@ -250,13 +289,13 @@ def profiles_json(files_dir):
         except Exception:
             cfg = {}
         susp = bool(bot._suspended_info(bot._profile_state(name)))
+        miss = _missing(cfg)
         rows.append({"name": name, "active": name == aktif,
                      "username": cfg.get("IG_USERNAME", ""),
                      "config": bot.config_file(name).exists(),
-                     "suspended": susp,
+                     "suspended": susp, "missing": miss,
                      "status": "SUSPEND" if susp else
-                     ("Sehat" if bot.config_file(name).exists()
-                      else "Belum setup")})
+                     ("Sehat" if not miss else "Belum setup")})
     return json.dumps({"active": aktif, "profiles": rows})
 
 def switch_profile_bridge(files_dir, name):
@@ -275,9 +314,7 @@ def add_profile(files_dir, name):
     if not name:
         return "Nama profil tidak valid"
     if name in bot.list_profiles():
-        bot.switch_profile(name)
-        return f"Profil '{name}' sudah ada, sekarang aktif"
-    bot.switch_profile(name)
+        return f"Profil '{name}' sudah ada (tidak langsung aktif, pakai tombol Pindah)"
     # buat file config kosong biar profil muncul di daftar
     p = bot.config_file(name)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -285,13 +322,46 @@ def add_profile(files_dir, name):
         p.write_text("{}")
         os.chmod(p, 0o600)
     bot._config_cache = None
-    return f"Profil baru '{name}' aktif, isi Setup lalu SIMPAN & CEK SESI"
+    return f"Profil baru '{name}' dibuat, belum aktif. Pindah ke profil itu lalu isi Setup"
 
-def reset_suspend(files_dir):
+def reset_suspend(files_dir, name=""):
     bot = _bind(files_dir)
-    if bot._clear_suspended():
-        return "Tanda SUSPEND profil aktif direset (pakai hanya sesudah appeal berhasil)"
-    return "Profil aktif tidak bertanda SUSPEND"
+    name = bot._clean_profile_name(name) or bot.active_profile()
+    st = bot._profile_state(name)
+    if st.pop("ig_suspended", None):
+        d = bot._runs_dir(name); d.mkdir(parents=True, exist_ok=True)
+        (d/"state.json").write_text(json.dumps(st))
+        return f"Tanda SUSPEND profil {name} direset (hanya sesudah appeal berhasil)"
+    return f"Profil {name} tidak bertanda SUSPEND"
+
+def delete_profile(files_dir, name):
+    bot = _bind(files_dir)
+    name = bot._clean_profile_name(name)
+    if not name or name == bot.DEFAULT_PROFILE:
+        return "Profil utama tidak bisa dihapus"
+    if name == bot.active_profile():
+        return "Profil aktif tidak bisa dihapus, pindah dulu"
+    p = bot.config_file(name)
+    if p.exists():
+        p.unlink()
+    bot._config_cache = None
+    return f"Profil {name} dihapus"
+
+def rename_profile(files_dir, old, new):
+    bot = _bind(files_dir)
+    old = bot._clean_profile_name(old); new = bot._clean_profile_name(new)
+    if not old or not new or old == bot.DEFAULT_PROFILE:
+        return "Nama tidak valid / profil utama tidak bisa diganti"
+    if new in bot.list_profiles():
+        return f"Profil '{new}' sudah ada"
+    p = bot.config_file(old)
+    if not p.exists():
+        return f"Profil '{old}' belum ada"
+    p.rename(bot.config_file(new))
+    if bot.active_profile() == old:
+        bot.switch_profile(new)
+    bot._config_cache = None
+    return f"Profil {old} diganti jadi {new}"
 
 def check_session(files_dir):
     bot = _bind(files_dir)
@@ -317,7 +387,11 @@ def settings_json(files_dir):
         "mode": bot.action_mode(st),
         "pr_enabled": bool(st.get("pr_enabled", True)),
         "ig_enabled": bool(st.get("ig_enabled", True)),
-        "speed": int(st.get("apk_speed", 1))})
+        "speed": int(st.get("apk_speed", 1)),
+        "username": bot.load_config().get("IG_USERNAME",""),
+        "has_token": bool(bot.load_config().get("PR_TOKEN") or bot.load_config().get("PR_COOKIE")),
+        "has_cookie": bool(bot.load_config().get("IG_COOKIE")),
+        "profile": bot.active_profile()})
 
 def save_settings(files_dir, brutal, tanpa_like, manasin, auto_wd,
                   mode, speed, pr_enabled=True, ig_enabled=True):
@@ -335,6 +409,14 @@ def save_settings(files_dir, brutal, tanpa_like, manasin, auto_wd,
     bot._save_wd_config(WD_ENABLED=bool(auto_wd))
     bot._config_cache = None
     return "Pengaturan tersimpan"
+
+def withdraw_info(files_dir):
+    bot = _bind(files_dir); bot._config_cache = None
+    cfg = bot._wd_config(); addr = cfg.get("address") or ""
+    masked = (addr[:6]+"…"+addr[-4:]) if len(addr)>12 else (addr or "alamat tersimpan di pr.social")
+    return json.dumps({"method": cfg["method"], "address": masked,
+                       "threshold": bot._wd_effective_threshold(cfg, cfg["method"]),
+                       "auto_wd": bool(cfg["enabled"])})
 
 def withdraw_now(files_dir):
     bot = _bind(files_dir)
@@ -354,9 +436,15 @@ def withdraw_now(files_dir):
                     f"${thr:.2f}, belum bisa withdraw")
         # tombol manual = niat eksplisit: aktifkan lalu submit
         # lewat jalur auto-WD yang sama (lock/pending/cooldown aman)
+        was = bool(cfg["enabled"])
         bot._save_wd_config(WD_ENABLED=True)
         bot._config_cache = None
-        hasil = bot.maybe_auto_withdraw(pr, bal)
+        try:
+            hasil = bot.maybe_auto_withdraw(pr, bal)
+        finally:
+            if not was:  # manual tidak menyalakan Auto-WD permanen
+                bot._save_wd_config(WD_ENABLED=False)
+                bot._config_cache = None
         pesan = {
             "submitted": "Withdraw TERKIRIM, menunggu paid",
             "pending": "WD pending di server, tahan submit baru",
