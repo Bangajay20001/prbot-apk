@@ -69,6 +69,22 @@ def setup_config(files_dir, ig_cookie, pr_token, ig_username):
         return "Tersimpan, tapi kurang: " + "; ".join(miss)
     return "Setup lengkap tersimpan"
 
+def setup_pr(files_dir, pr_token):
+    """Langkah 1: token pr.social saja, terpisah dari cookie IG."""
+    cookie, token = _parse_paste("", pr_token)
+    if not token:
+        return "Token pr.social kosong, tempel tokennya dulu"
+    r = setup_config(files_dir, "", token, "")
+    return "Token pr.social tersimpan. " + ("Lanjut langkah 2 cookie IG" if "kurang" in r else "Setup lengkap")
+
+def setup_ig(files_dir, ig_cookie, ig_username):
+    """Langkah 2: cookie + username IG saja, terpisah dari token."""
+    cookie, _ = _parse_paste(ig_cookie, "")
+    if not cookie and not _clean(ig_username):
+        return "Cookie IG kosong, tempel cookie-nya dulu"
+    r = setup_config(files_dir, cookie, "", ig_username)
+    return "Cookie IG tersimpan. " + ("Masih kurang: " + r.split("kurang:")[-1].strip() if "kurang" in r else "Setup lengkap, tinggal CEK SESI / START")
+
 def validate_config(files_dir):
     bot = _bind(files_dir)
     bot._config_cache = None
