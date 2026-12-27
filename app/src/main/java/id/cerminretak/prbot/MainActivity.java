@@ -1,7 +1,7 @@
 package id.cerminretak.prbot;
 import android.app.Activity; import android.content.*; import android.graphics.Color;
 import android.os.*; import android.view.*; import android.widget.*;
-import com.chaquo.python.*;
+import com.chaquo.python.*; import com.chaquo.python.android.AndroidPlatform;
 import java.io.*; import java.nio.charset.StandardCharsets;
 public class MainActivity extends Activity {
  EditText igCookie, prToken, igUser; TextView logView, statusView; Spinner speed, mode;

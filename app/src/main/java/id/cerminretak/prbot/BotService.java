@@ -1,6 +1,6 @@
 package id.cerminretak.prbot;
 import android.app.*; import android.content.Intent; import android.os.*;
-import com.chaquo.python.*;
+import com.chaquo.python.*; import com.chaquo.python.android.AndroidPlatform;
 import java.io.*;
 public class BotService extends Service {
  Thread thread; PowerManager.WakeLock wake;
