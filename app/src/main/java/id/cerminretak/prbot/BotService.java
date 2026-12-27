@@ -17,6 +17,10 @@ public class BotService extends Service {
   int jedaMin=intent!=null?intent.getIntExtra("jedaMin",15):15;
   int jedaMax=intent!=null?intent.getIntExtra("jedaMax",30):30;
   String mode=intent!=null?intent.getStringExtra("mode"):"mix";
+  boolean brutal=intent==null||intent.getBooleanExtra("brutal",true);
+  boolean tanpaLike=intent!=null&&intent.getBooleanExtra("tanpaLike",false);
+  boolean manasin=intent==null||intent.getBooleanExtra("manasin",true);
+  boolean autoWd=intent==null||intent.getBooleanExtra("autoWd",true);
   if(thread==null||!thread.isAlive()){
    thread=new Thread(()->{
     try{
@@ -26,7 +30,7 @@ public class BotService extends Service {
      py.getModule("sys").put("stdout",py.getBuiltins().callAttr("open",
        new File(getFilesDir(),"bot.log").getAbsolutePath(),"a",1));
      py.getModule("sys").put("stderr",py.getModule("sys").get("stdout"));
-     py.getModule("bot_bridge").callAttr("run_bot",getFilesDir().getAbsolutePath(),jedaMin,jedaMax,mode);
+     py.getModule("bot_bridge").callAttr("run_bot",getFilesDir().getAbsolutePath(),jedaMin,jedaMax,mode,brutal,tanpaLike,manasin,autoWd);
     }catch(Exception e){try(FileWriter w=new FileWriter(new File(getFilesDir(),"bot.log"),true)){
       w.write("ERROR service: "+e+"\n");}catch(Exception ignored){}}
     stopSelf();
