@@ -6,12 +6,12 @@ import java.io.*; import java.nio.charset.StandardCharsets;
 import org.json.*;
 public class MainActivity extends Activity {
  EditText igCookie, prToken, igUser;
- TextView logView, statusView, dashView, freezeView, profileView, headerSub;
+ TextView statusView, dashView, freezeView, profileView, headerSub;
  Switch swBrutal, swTanpaLike, swManasin, swAutoWd, swPrOn, swIgOn; TextView prView, igView;
  ProgressBar wdBar; Handler h=new Handler(Looper.getMainLooper());
  LinearLayout[] panels=new LinearLayout[4]; Button[] navBtns=new Button[4];
  Button[] speedBtns=new Button[4]; Button[] modeBtns=new Button[3];
- int speedIdx=1, modeIdx=0, curPanel=0; boolean running=false, loadingSettings=false, dashBusy=false; long lastDash=0,lastLogLen=-1; TextView step1Status,step2Status;
+ int speedIdx=1, modeIdx=0, curPanel=0, logFilter=0; LinearLayout logCards; TextView logSummary; Button[] logFilterBtns=new Button[3]; java.util.List<String[]> logEntries=new java.util.ArrayList<>(); boolean running=false, loadingSettings=false, dashBusy=false; long lastDash=0,lastLogLen=-1; TextView step1Status,step2Status;
  String[] speedNames={"Kilat","Brutal","Cepat","Aman"};
  String[] modeNames={"Mix","Follow","Like"};
  int dp(int v){return (int)(v*getResources().getDisplayMetrics().density);}
@@ -86,10 +86,17 @@ public class MainActivity extends Activity {
   start1.setOnClickListener(v->startBot());stop1.setOnClickListener(v->stopBot());
 
   LinearLayout lg=panels[1];
-  lg.addView(tv("LOG LIVE",13,0xFF38BDF8,true));
-  logView=tv("Belum ada log.",12,0xFFCBD5E1,false);
-  logView.setBackgroundColor(0xFF020617);logView.setPadding(dp(12),dp(12),dp(12),dp(12));
-  lg.addView(logView);
+  lg.addView(tv("Aktivitas Bot",22,Color.WHITE,true));
+  lg.addView(tv("Terbaru di atas • ketuk filter buat saring",12,0xFF94A3B8,false));
+  logSummary=tv("Belum ada aktivitas",13,Color.WHITE,true);
+  logSummary.setBackgroundColor(0xFF111C30);logSummary.setPadding(dp(14),dp(12),dp(14),dp(12));
+  lg.addView(logSummary);
+  segRow(lg,logFilterBtns,new String[]{"Semua","✓ Sukses","✕ Gagal"},new View.OnClickListener[]{
+   v->{logFilter=0;paintSeg(logFilterBtns,0);renderLogCards();},
+   v->{logFilter=1;paintSeg(logFilterBtns,1);renderLogCards();},
+   v->{logFilter=2;paintSeg(logFilterBtns,2);renderLogCards();}});
+  paintSeg(logFilterBtns,0);
+  logCards=col();lg.addView(logCards);
   freezeView=tv("Freeze tracker: memuat…",14,Color.WHITE,false);
   freezeView.setBackgroundColor(0xFF111C30);freezeView.setPadding(dp(14),dp(12),dp(14),dp(12));
   lg.addView(freezeView);
@@ -153,7 +160,7 @@ public class MainActivity extends Activity {
   save.setOnClickListener(v->{toast("Cek sesi…");
    bg(()->{String c=py("check_session",getFilesDir().getAbsolutePath());
     h.post(()->{toast(c);refreshDash(true);refreshProfiles();});});});
-  st.addView(tv("\nVersi 1.4 ringan • update install menimpa, config tetap aman.",12,0xFF64748B,false));
+  st.addView(tv("\nVersi 1.5 log rapi • update install menimpa, config tetap aman.",12,0xFF64748B,false));
 
   CompoundButton.OnCheckedChangeListener tog=(v,on)->{if(!loadingSettings)saveSettings();};
   swBrutal.setOnCheckedChangeListener(tog);swTanpaLike.setOnCheckedChangeListener(tog);
@@ -273,12 +280,51 @@ public class MainActivity extends Activity {
  String num(JSONObject o,String k){return o.isNull(k)?"-":String.valueOf(o.opt(k));}
  String str(JSONObject o,String k){return o.isNull(k)?"-":o.optString(k,"-");}
  String money(JSONObject o,String k){return o.isNull(k)?"-":String.format("$%.4f",o.optDouble(k));}
+ String cleanLog(String x){return x.replaceAll("\u001B\\[[0-9;]*m","").replaceAll("[\\u2500-\\u257F]+"," ").trim();}
+ int logKind(String m){String l=m.toLowerCase();
+  if(l.contains("error")||l.contains("gagal")||l.contains("failed")||l.contains("suspend")||l.contains("block")||l.contains("429")||l.contains("ditolak"))return 2;
+  if(l.contains("sukses")||l.contains("berhasil")||l.contains("queued")||l.contains("terverifikasi")||l.contains("paid")||l.contains(" ok")||l.contains("selesai"))return 1;
+  return 0;}
+ String logIcon(String m,int k){String l=m.toLowerCase();
+  if(k==2)return "✕"; if(l.contains("follow"))return "👤"; if(l.contains("like"))return "❤";
+  if(l.contains("saldo")||l.contains("withdraw")||l.contains(" wd"))return "💰";
+  if(l.contains("jeda")||l.contains("cooldown")||l.contains("menunggu")||l.contains("tunggu"))return "⏳";
+  if(k==1)return "✓"; return "•";}
+ void renderLogCards(){if(logCards==null)return;logCards.removeAllViews();
+  int ok=0,bad=0;for(String[] e:logEntries){int k=Integer.parseInt(e[2]);if(k==1)ok++;if(k==2)bad++;}
+  logSummary.setText("✓ "+ok+" sukses    ✕ "+bad+" gagal    • "+logEntries.size()+" aktivitas");
+  int shown=0;
+  for(int i=logEntries.size()-1;i>=0&&shown<60;i--){String[] e=logEntries.get(i);int k=Integer.parseInt(e[2]);
+   if(logFilter!=0&&k!=logFilter)continue;shown++;
+   LinearLayout card=new LinearLayout(this);card.setOrientation(0);
+   card.setBackgroundColor(k==2?0xFF2A1218:k==1?0xFF0C2A1E:0xFF111C30);
+   card.setPadding(dp(12),dp(10),dp(12),dp(10));
+   LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.setMargins(0,dp(4),0,dp(4));card.setLayoutParams(lp);
+   TextView ic=tv(logIcon(e[1],k),18,k==2?0xFFF87171:k==1?0xFF34D399:0xFF38BDF8,true);
+   ic.setGravity(17);ic.setMinWidth(dp(40));card.addView(ic);
+   LinearLayout tx=col();tx.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));
+   String msg=e[1];String title=msg.length()>90?msg.substring(0,90)+"…":msg;
+   tx.addView(tv(title,14,Color.WHITE,true));
+   tx.addView(tv(k==2?"Gagal — cek detail di atas":k==1?"Sukses":"Info",11,k==2?0xFFF87171:k==1?0xFF34D399:0xFF94A3B8,false));
+   card.addView(tx);
+   card.addView(tv(e[0],11,0xFF94A3B8,false));
+   logCards.addView(card);}
+  if(shown==0){TextView e=tv(logEntries.isEmpty()?"Belum ada aktivitas. Tekan START BOT, hasilnya muncul di sini sebagai kartu.":"Tidak ada aktivitas di filter ini.",13,0xFF94A3B8,false);
+   e.setBackgroundColor(0xFF111C30);e.setPadding(dp(14),dp(14),dp(14),dp(14));logCards.addView(e);}}
  void refreshLogNow(){try{File f=new File(getFilesDir(),"bot.log");
    if(f.exists()&&f.length()!=lastLogLen){lastLogLen=f.length();
     RandomAccessFile raf=new RandomAccessFile(f,"r");
-    long from=Math.max(0,raf.length()-8000);raf.seek(from);
+    long from=Math.max(0,raf.length()-16000);raf.seek(from);
     byte[] buf=new byte[(int)(raf.length()-from)];raf.readFully(buf);raf.close();
-    logView.setText(new String(buf,StandardCharsets.UTF_8));}
+    String raw=new String(buf,StandardCharsets.UTF_8);
+    logEntries.clear();
+    for(String line:raw.split("\n")){String c=cleanLog(line);if(c.length()<3)continue;
+     java.util.regex.Matcher m=java.util.regex.Pattern.compile("^\\[(\\d{2}:\\d{2}(?::\\d{2})?)\\]\\s*(.*)$").matcher(c);
+     if(m.matches()){String msg=m.group(2).trim();if(msg.length()>2)
+       logEntries.add(new String[]{m.group(1),msg,String.valueOf(logKind(msg))});}
+     else if(!logEntries.isEmpty()&&c.length()>3){String[] last=logEntries.get(logEntries.size()-1);
+       if(last[1].length()<160)last[1]=last[1]+" "+c;}}
+    renderLogCards();}
   }catch(Exception ignored){}}
  void refreshLog(){if(curPanel==1)refreshLogNow();
   h.postDelayed(this::refreshLog,3000);}
