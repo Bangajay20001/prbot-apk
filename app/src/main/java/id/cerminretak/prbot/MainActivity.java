@@ -90,13 +90,22 @@ public class MainActivity extends Activity {
   wdBar=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);wdBar.setMax(100);d.addView(wdBar);
   Button refresh=btn("↻ REFRESH DASHBOARD",0xFF1E3A5F);d.addView(refresh);
   refresh.setOnClickListener(v->{toast("Memuat dashboard…");refreshDash(true);});
-  d.addView(tv("\nMODE AKSI",13,0xFF38BDF8,true));
-  segRow(d,modeBtns,modeNames,new View.OnClickListener[]{
-   v->{modeIdx=0;paintSeg(modeBtns,0);saveSettings();},
-   v->{modeIdx=1;paintSeg(modeBtns,1);saveSettings();},
-   v->{modeIdx=2;paintSeg(modeBtns,2);saveSettings();}});
-  swBrutal=sw("Brutal+Awet (budget 48/jam)",true);d.addView(swBrutal);
+  d.addView(tv("\n⚙ MODE & KECEPATAN (semua di sini)",15,0xFF34D399,true));
+  d.addView(tv("Kecepatan",13,0xFF38BDF8,true));
+  segRow(d,speedBtns,new String[]{"Kilat\n5-15s","Brutal\n15-30s","Cepat\n45-90s","Aman\n120-240s"},new View.OnClickListener[]{
+   v->{speedIdx=0;paintSeg(speedBtns,0);saveSettings();toast("Kilat 5-15 detik");},
+   v->{speedIdx=1;paintSeg(speedBtns,1);saveSettings();toast("Brutal 15-30 detik");},
+   v->{speedIdx=2;paintSeg(speedBtns,2);saveSettings();toast("Cepat 45-90 detik");},
+   v->{speedIdx=3;paintSeg(speedBtns,3);saveSettings();toast("Aman 120-240 detik");}});
+  d.addView(tv("Mode aksi",13,0xFF38BDF8,true));
+  segRow(d,modeBtns,new String[]{"Mix","Follow only","Like only"},new View.OnClickListener[]{
+   v->{modeIdx=0;paintSeg(modeBtns,0);saveSettings();toast("Mode Mix");},
+   v->{modeIdx=1;paintSeg(modeBtns,1);saveSettings();toast("Mode Follow only");},
+   v->{modeIdx=2;paintSeg(modeBtns,2);saveSettings();toast("Mode Like only");}});
+  swBrutal=sw("Brutal+Awet (budget follow 48/jam, like 60/jam)",true);d.addView(swBrutal);
   swTanpaLike=sw("Tanpa like",false);d.addView(swTanpaLike);
+  swManasin=sw("Manasin akun (feed ringan tiap 25 tugas)",true);d.addView(swManasin);
+  swAutoWd=sw("Auto-WD (USDT BEP20, min $0.10)",true);d.addView(swAutoWd);
   LinearLayout row1=new LinearLayout(this);row1.setOrientation(0);
   Button start1=btn("▶ START BOT",0xFF16A34A);Button stop1=btn("■ STOP BOT",0xFFDC2626);
   row1.addView(start1,new LinearLayout.LayoutParams(0,-2,1));
@@ -167,19 +176,12 @@ public class MainActivity extends Activity {
    String ck=igCookie.getText().toString(),us=igUser.getText().toString();igCookie.setText("");
    bg(()->{String r=py("setup_ig",getFilesDir().getAbsolutePath(),ck,us);
     h.post(()->{step2Status.setText(r);toast(r);refreshDash(true);});});});
-  st.addView(tv("\nKECEPATAN",13,0xFF38BDF8,true));
-  segRow(st,speedBtns,speedNames,new View.OnClickListener[]{
-   v->{speedIdx=0;paintSeg(speedBtns,0);saveSettings();toast("Kilat 5-15 detik");},
-   v->{speedIdx=1;paintSeg(speedBtns,1);saveSettings();toast("Brutal 15-30 detik");},
-   v->{speedIdx=2;paintSeg(speedBtns,2);saveSettings();toast("Cepat 45-90 detik");},
-   v->{speedIdx=3;paintSeg(speedBtns,3);saveSettings();toast("Aman 120-240 detik");}});
-  swAutoWd=sw("Auto Withdraw (USDT BEP20, min $0.10)",true);st.addView(swAutoWd);
-  swManasin=sw("Manasin akun (feed ringan tiap 25 tugas)",true);st.addView(swManasin);
+  st.addView(tv("\nMode & kecepatan ada di Dashboard (semua mode di satu tempat).",12,0xFF94A3B8,false));
   Button save=btn("CEK SESI (sesudah langkah 1+2)",0xFF16A34A);st.addView(save);
   save.setOnClickListener(v->{toast("Cek sesi…");
    bg(()->{String c=py("check_session",getFilesDir().getAbsolutePath());
     h.post(()->{toast(c);refreshDash(true);refreshProfiles();});});});
-  st.addView(tv("\nVersi 1.5 log rapi • update install menimpa, config tetap aman.",12,0xFF64748B,false));
+  st.addView(tv("\nVersi 1.6 semua mode di Dashboard • update install menimpa, config tetap aman.",12,0xFF64748B,false));
 
   CompoundButton.OnCheckedChangeListener tog=(v,on)->{if(!loadingSettings)saveSettings();};
   swBrutal.setOnCheckedChangeListener(tog);swTanpaLike.setOnCheckedChangeListener(tog);
