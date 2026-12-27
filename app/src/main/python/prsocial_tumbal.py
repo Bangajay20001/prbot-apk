@@ -96,6 +96,17 @@ CONFIG_KEYS = ("PR_TOKEN", "PR_COOKIE", "IG_COOKIE", "IG_USERNAME",
 PROFILES_DIR = HERE / "profiles"
 ACTIVE_PROFILE_FILE = PROFILES_DIR / "active.txt"
 DEFAULT_PROFILE = "utama"
+STOP_FILE = None  # APK: file flag tombol STOP (None di Termux)
+
+def _stop_requested() -> bool:
+    try:
+        return bool(STOP_FILE and Path(STOP_FILE).exists())
+    except Exception:
+        return False
+
+def _check_stop() -> None:
+    if _stop_requested():
+        raise KeyboardInterrupt("STOP dari aplikasi")
 
 
 def _clean_profile_name(name: str) -> str:
@@ -5632,11 +5643,14 @@ def _sleep_countdown(seconds: float, label: str) -> None:
         log(f"{label}: tunggu {int(left)}s "
             f"({int(left) // 60}m{int(left) % 60:02d}d), "
             f"Ctrl+C berhenti")
+        _last_log = left
         while left > 0:
-            step = min(30.0, left)
+            _check_stop()
+            step = min(2.0, left)
             time.sleep(step)
             left -= step
-            if left > 0:
+            if left > 0 and _last_log - left >= 30:
+                _last_log = left
                 log(f"  ...{label} sisa {int(left)}s")
         return
     start = time.monotonic()
@@ -5656,6 +5670,7 @@ def _sleep_countdown(seconds: float, label: str) -> None:
                 f"{paint('[' + bar + ']', 'cyan')} {pct:3d}% "
                 f"sisa {int(left) // 60}m{int(left) % 60:02d}d   ")
             sys.stdout.flush()
+            _check_stop()
             time.sleep(min(1.0, left))
     finally:
         sys.stdout.write("\r" + " " * (term_cols() - 1) + "\r")
@@ -5874,6 +5889,7 @@ def cmd_auto(args) -> int:
             f"{type(e).__name__}: {e}")
     try:
         while True:
+            _check_stop()
             if max_n and percobaan >= max_n:
                 break
             if time.monotonic() - last_health >= 1800:  # 30 menit

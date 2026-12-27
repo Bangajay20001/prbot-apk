@@ -46,7 +46,8 @@ def _missing(cfg):
 def setup_config(files_dir, ig_cookie, pr_token, ig_username):
     bot = _bind(files_dir)
     cookie, token = _parse_paste(ig_cookie, pr_token)
-    p = Path(files_dir) / "prsocial_config.json"
+    p = bot.config_file()  # v1.3: profil aktif, bukan selalu utama
+    p.parent.mkdir(parents=True, exist_ok=True)
     cfg = {}
     if p.exists():
         try:
@@ -81,7 +82,12 @@ def dashboard_json(files_dir):
            "balance": None, "wd_target": 0.10, "paid": None,
            "review": None, "gagal": None, "total": None,
            "sukses_pct": None, "budget_follow": None,
-           "budget_like": None, "freeze": "", "error": ""}
+           "budget_like": None, "freeze": "", "error": "",
+           "profile": bot.active_profile(), "pr_username": "",
+           "total_earned": None, "freeze_beku": None,
+           "freeze_siap": None, "freeze_next": "",
+           "session": "", "auto_wd": False, "suspended": False,
+           "wd_status": ""}
     try:
         st = bot.load_state()
         bf = bot._action_budget(st, "follow")
@@ -92,6 +98,18 @@ def dashboard_json(files_dir):
         pass
     try:
         out["freeze"] = bot._freeze_line()
+        fz = bot._freeze_estimate()
+        out["freeze_beku"] = round(fz["beku"], 4)
+        out["freeze_siap"] = round(fz["siap"], 4)
+        out["freeze_next"] = (bot._fmt_wib(fz["next_ready"])
+                              if fz["next_ready"] else "-")
+    except Exception:
+        pass
+    try:
+        out["session"] = bot._session_status_line()
+        out["auto_wd"] = bool(bot._wd_config()["enabled"])
+        out["wd_status"] = bot._wd_status_line()
+        out["suspended"] = bool(bot._suspended_info())
     except Exception:
         pass
     try:
@@ -107,6 +125,12 @@ def dashboard_json(files_dir):
             _, me = pr.me()
             user = me.get("user") or me
             out["balance"] = float(user.get("balance") or 0)
+            out["pr_username"] = user.get("username") or ""
+            try:
+                _, summ = pr.summary()
+                out["total_earned"] = bot._total_earned(summ)
+            except Exception:
+                pass
             stats = bot._today_task_stats(force=True) or {}
             out["paid"] = stats.get("paid")
             out["review"] = stats.get("review")
@@ -121,6 +145,11 @@ def dashboard_json(files_dir):
 def run_bot(files_dir, jeda_min, jeda_max, mode,
             brutal=True, tanpa_like=False, manasin=True, auto_wd=True):
     bot = _bind(files_dir)
+    bot.STOP_FILE = Path(files_dir) / "stop.flag"
+    try:
+        bot.STOP_FILE.unlink()
+    except Exception:
+        pass
     bot._config_cache = None  # FIX v1.2: baca config fresh tiap START
     miss = _missing(bot.load_config())
     if miss:
@@ -158,3 +187,141 @@ def run_bot(files_dir, jeda_min, jeda_max, mode,
     except Exception:
         print(traceback.format_exc(), flush=True)
         return 1
+
+# ---------- v1.3: semua tombol preview berfungsi ----------
+def request_stop(files_dir):
+    Path(files_dir).mkdir(parents=True, exist_ok=True)
+    (Path(files_dir) / "stop.flag").write_text("stop")
+    return "STOP diminta, bot berhenti bersih (tugas aktif dibatalkan terverifikasi)"
+
+def profiles_json(files_dir):
+    bot = _bind(files_dir)
+    bot._config_cache = None
+    aktif = bot.active_profile()
+    rows = []
+    for name in bot.list_profiles():
+        cfg = {}
+        try:
+            cfg = json.loads(bot.config_file(name).read_text())
+        except Exception:
+            cfg = {}
+        susp = bool(bot._suspended_info(bot._profile_state(name)))
+        rows.append({"name": name, "active": name == aktif,
+                     "username": cfg.get("IG_USERNAME", ""),
+                     "config": bot.config_file(name).exists(),
+                     "suspended": susp,
+                     "status": "SUSPEND" if susp else
+                     ("Sehat" if bot.config_file(name).exists()
+                      else "Belum setup")})
+    return json.dumps({"active": aktif, "profiles": rows})
+
+def switch_profile_bridge(files_dir, name):
+    bot = _bind(files_dir)
+    name = bot._clean_profile_name(name)
+    if not name:
+        return "Nama profil tidak valid"
+    if name not in bot.list_profiles():
+        return f"Profil '{name}' belum ada, pakai + Tambah Profil"
+    bot.switch_profile(name)
+    return f"Profil aktif: {name} (jalan bergantian, jangan barengan)"
+
+def add_profile(files_dir, name):
+    bot = _bind(files_dir)
+    name = bot._clean_profile_name(name)
+    if not name:
+        return "Nama profil tidak valid"
+    if name in bot.list_profiles():
+        bot.switch_profile(name)
+        return f"Profil '{name}' sudah ada, sekarang aktif"
+    bot.switch_profile(name)
+    # buat file config kosong biar profil muncul di daftar
+    p = bot.config_file(name)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if not p.exists():
+        p.write_text("{}")
+        os.chmod(p, 0o600)
+    bot._config_cache = None
+    return f"Profil baru '{name}' aktif, isi Setup lalu SIMPAN & CEK SESI"
+
+def reset_suspend(files_dir):
+    bot = _bind(files_dir)
+    if bot._clear_suspended():
+        return "Tanda SUSPEND profil aktif direset (pakai hanya sesudah appeal berhasil)"
+    return "Profil aktif tidak bertanda SUSPEND"
+
+def check_session(files_dir):
+    bot = _bind(files_dir)
+    bot._config_cache = None
+    miss = _missing(bot.load_config())
+    if miss:
+        return "Kurang: " + "; ".join(miss)
+    try:
+        status, msg = bot.cookie_health_check()
+        return f"[{status}] {msg}"
+    except Exception as e:
+        return f"Cek sesi gagal: {type(e).__name__}: {e}"
+
+def settings_json(files_dir):
+    bot = _bind(files_dir)
+    bot._config_cache = None
+    st = bot.load_state()
+    return json.dumps({
+        "brutal": bool(st.get("brutal_awet", True)),
+        "tanpa_like": bool(st.get("tanpa_like", False)),
+        "manasin": bool(st.get("manasin", True)),
+        "auto_wd": bool(bot._wd_config()["enabled"]),
+        "mode": bot.action_mode(st),
+        "speed": int(st.get("apk_speed", 1))})
+
+def save_settings(files_dir, brutal, tanpa_like, manasin, auto_wd,
+                  mode, speed):
+    bot = _bind(files_dir)
+    bot._config_cache = None
+    st = bot.load_state()
+    st["brutal_awet"] = bool(brutal)
+    st["tanpa_like"] = bool(tanpa_like)
+    st["manasin"] = bool(manasin)
+    st["apk_speed"] = int(speed)
+    bot.save_state(st)
+    bot._set_action_mode(mode, st)
+    bot._save_wd_config(WD_ENABLED=bool(auto_wd))
+    bot._config_cache = None
+    return "Pengaturan tersimpan"
+
+def withdraw_now(files_dir):
+    bot = _bind(files_dir)
+    bot._config_cache = None
+    miss = _missing(bot.load_config())
+    if miss:
+        return "Kurang: " + "; ".join(miss)
+    try:
+        pr = bot.PrWeb()
+        _, me = pr.me()
+        user = me.get("user") or me
+        bal = float(user.get("balance") or 0)
+        cfg = bot._wd_config()
+        thr = bot._wd_effective_threshold(cfg, cfg["method"])
+        if bal < thr:
+            return (f"Saldo ${bal:.4f} di bawah ambang WD "
+                    f"${thr:.2f}, belum bisa withdraw")
+        # tombol manual = niat eksplisit: aktifkan lalu submit
+        # lewat jalur auto-WD yang sama (lock/pending/cooldown aman)
+        bot._save_wd_config(WD_ENABLED=True)
+        bot._config_cache = None
+        hasil = bot.maybe_auto_withdraw(pr, bal)
+        pesan = {
+            "submitted": "Withdraw TERKIRIM, menunggu paid",
+            "pending": "WD pending di server, tahan submit baru",
+            "below": "Saldo di bawah ambang, belum submit",
+            "cooldown": "Cooldown sesudah submit/gagal, coba lagi nanti",
+            "blocked": "Diblokir (2FA/email/alamat), selesaikan manual di dashboard pr.social",
+            "no_method": "Metode payout belum ada, atur dulu di pr.social",
+            "failed": "Submit gagal, cooldown aktif (lihat log)",
+            "unknown": "Status submit tidak tahu, tahan anti dobel",
+            "off": "Auto-WD mati",
+        }.get(hasil, f"Hasil withdraw: {hasil}")
+        return pesan
+    except SystemExit as e:
+        return f"Withdraw gagal: {e}"
+    except Exception as e:
+        return f"Withdraw gagal: {type(e).__name__}: {e}"

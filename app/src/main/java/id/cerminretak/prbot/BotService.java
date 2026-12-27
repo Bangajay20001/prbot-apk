@@ -38,5 +38,7 @@ public class BotService extends Service {
   }
   return START_STICKY;
  }
- public void onDestroy(){if(wake!=null&&wake.isHeld())wake.release(); super.onDestroy();}
+ public void onDestroy(){try{new FileWriter(new File(getFilesDir(),"stop.flag")).close();}catch(Exception ignored){}
+  if(thread!=null)thread.interrupt();
+  if(wake!=null&&wake.isHeld())wake.release(); super.onDestroy();}
 }
