@@ -3,3 +3,4 @@ release.keystore
 build/
 app/build/
 .gradle/
+UPGRADE.md
