@@ -103,7 +103,13 @@ def dashboard_json(files_dir):
            "total_earned": None, "freeze_beku": None,
            "freeze_siap": None, "freeze_next": "",
            "session": "", "auto_wd": False, "suspended": False,
-           "wd_status": ""}
+           "wd_status": "", "pr_enabled": True, "ig_enabled": True}
+    try:
+        _st0 = bot.load_state()
+        out["pr_enabled"] = bool(_st0.get("pr_enabled", True))
+        out["ig_enabled"] = bool(_st0.get("ig_enabled", True))
+    except Exception:
+        pass
     try:
         st = bot.load_state()
         bf = bot._action_budget(st, "follow")
@@ -168,6 +174,11 @@ def run_bot(files_dir, jeda_min, jeda_max, mode,
         pass
     bot._config_cache = None  # FIX v1.2: baca config fresh tiap START
     miss = _missing(bot.load_config())
+    _st = bot.load_state()
+    if not _st.get("pr_enabled", True):
+        miss.append("Token pr.social NONAKTIF (nyalakan di dashboard)")
+    if not _st.get("ig_enabled", True):
+        miss.append("Cookie IG NONAKTIF (nyalakan di dashboard)")
     if miss:
         print("ERROR setup belum lengkap: " + "; ".join(miss), flush=True)
         return 2
@@ -287,10 +298,12 @@ def settings_json(files_dir):
         "manasin": bool(st.get("manasin", True)),
         "auto_wd": bool(bot._wd_config()["enabled"]),
         "mode": bot.action_mode(st),
+        "pr_enabled": bool(st.get("pr_enabled", True)),
+        "ig_enabled": bool(st.get("ig_enabled", True)),
         "speed": int(st.get("apk_speed", 1))})
 
 def save_settings(files_dir, brutal, tanpa_like, manasin, auto_wd,
-                  mode, speed):
+                  mode, speed, pr_enabled=True, ig_enabled=True):
     bot = _bind(files_dir)
     bot._config_cache = None
     st = bot.load_state()
@@ -298,6 +311,8 @@ def save_settings(files_dir, brutal, tanpa_like, manasin, auto_wd,
     st["tanpa_like"] = bool(tanpa_like)
     st["manasin"] = bool(manasin)
     st["apk_speed"] = int(speed)
+    st["pr_enabled"] = bool(pr_enabled)
+    st["ig_enabled"] = bool(ig_enabled)
     bot.save_state(st)
     bot._set_action_mode(mode, st)
     bot._save_wd_config(WD_ENABLED=bool(auto_wd))

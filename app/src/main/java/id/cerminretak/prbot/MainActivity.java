@@ -7,7 +7,7 @@ import org.json.*;
 public class MainActivity extends Activity {
  EditText igCookie, prToken, igUser;
  TextView logView, statusView, dashView, freezeView, profileView, headerSub;
- Switch swBrutal, swTanpaLike, swManasin, swAutoWd;
+ Switch swBrutal, swTanpaLike, swManasin, swAutoWd, swPrOn, swIgOn; TextView prView, igView;
  ProgressBar wdBar; Handler h=new Handler(Looper.getMainLooper());
  LinearLayout[] panels=new LinearLayout[4]; Button[] navBtns=new Button[4];
  Button[] speedBtns=new Button[4]; Button[] modeBtns=new Button[3];
@@ -58,10 +58,17 @@ public class MainActivity extends Activity {
   root.addView(nav); setContentView(root);
 
   LinearLayout d=panels[0];
-  d.addView(tv("DASHBOARD",13,0xFF38BDF8,true));
-  dashView=tv("Memuat saldo…",15,Color.WHITE,false);
-  dashView.setBackgroundColor(0xFF111C30);dashView.setPadding(dp(14),dp(12),dp(14),dp(12));
-  d.addView(dashView);
+  d.addView(tv("SPACE PR.SOCIAL",13,0xFF38BDF8,true));
+  prView=tv("Memuat saldo…",15,Color.WHITE,false);
+  prView.setBackgroundColor(0xFF0F2A44);prView.setPadding(dp(14),dp(12),dp(14),dp(12));
+  d.addView(prView);
+  swPrOn=sw("Token pr.social AKTIF",true);d.addView(swPrOn);
+  d.addView(tv("\nSPACE INSTAGRAM",13,0xFFF472B6,true));
+  igView=tv("Memuat sesi IG…",15,Color.WHITE,false);
+  igView.setBackgroundColor(0xFF2A1030);igView.setPadding(dp(14),dp(12),dp(14),dp(12));
+  d.addView(igView);
+  swIgOn=sw("Cookie IG AKTIF",true);d.addView(swIgOn);
+  dashView=prView;
   wdBar=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);wdBar.setMax(100);d.addView(wdBar);
   Button refresh=btn("↻ REFRESH DASHBOARD",0xFF1E3A5F);d.addView(refresh);
   refresh.setOnClickListener(v->{toast("Memuat dashboard…");refreshDash(true);});
@@ -151,6 +158,9 @@ public class MainActivity extends Activity {
   CompoundButton.OnCheckedChangeListener tog=(v,on)->{if(!loadingSettings)saveSettings();};
   swBrutal.setOnCheckedChangeListener(tog);swTanpaLike.setOnCheckedChangeListener(tog);
   swManasin.setOnCheckedChangeListener(tog);swAutoWd.setOnCheckedChangeListener(tog);
+  CompoundButton.OnCheckedChangeListener tog2=(v,on)->{if(loadingSettings)return;
+   saveSettings();toast((v==swPrOn?"Token pr.social ":"Cookie IG ")+(on?"DIAKTIFKAN":"DINONAKTIFKAN (tidak dihapus)"));};
+  swPrOn.setOnCheckedChangeListener(tog2);swIgOn.setOnCheckedChangeListener(tog2);
   showPanel(0);loadDashCache();bg(()->{py("settings_json",getFilesDir().getAbsolutePath());});loadSettings();refreshDash(false);h.postDelayed(this::refreshProfiles,1500);
   h.postDelayed(this::refreshLog,1000);
  }
@@ -167,11 +177,13 @@ public class MainActivity extends Activity {
    String m=o.optString("mode","mix");
    modeIdx=m.equals("follow")?1:m.equals("like")?2:0;paintSeg(modeBtns,modeIdx);
    speedIdx=Math.max(0,Math.min(3,o.optInt("speed",1)));paintSeg(speedBtns,speedIdx);
+   swPrOn.setChecked(o.optBoolean("pr_enabled",true));
+   swIgOn.setChecked(o.optBoolean("ig_enabled",true));
    loadingSettings=false;});}catch(Exception ignored){}});}
  void saveSettings(){String[] modes={"mix","follow","like"};
   bg(()->py("save_settings",getFilesDir().getAbsolutePath(),swBrutal.isChecked(),
    swTanpaLike.isChecked(),swManasin.isChecked(),swAutoWd.isChecked(),
-   modes[modeIdx],speedIdx));}
+   modes[modeIdx],speedIdx,swPrOn.isChecked(),swIgOn.isChecked()));}
  String saveSetup(){String r=py("setup_config",getFilesDir().getAbsolutePath(),
    igCookie.getText().toString(),prToken.getText().toString(),igUser.getText().toString());
   igCookie.setText("");prToken.setText("");return r;}
@@ -218,7 +230,8 @@ public class MainActivity extends Activity {
     pf.addView(b);}}catch(Exception ignored){}});}catch(Exception e){
   h.post(()->profileView.setText("Profil gagal dimuat: "+e.getMessage()));}});}
  void loadDashCache(){try{SharedPreferences sp=getSharedPreferences("dash",0);
-  String t=sp.getString("txt",null);if(t!=null){dashView.setText(t);
+  String t=sp.getString("txt",null);if(t!=null){prView.setText(t);
+   igView.setText(sp.getString("igtxt",""));
    freezeView.setText(sp.getString("frz",""));headerSub.setText(sp.getString("sub",""));
    wdBar.setProgress(sp.getInt("pct",0));}}catch(Exception ignored){}}
  void refreshDash(){refreshDash(false);}
@@ -233,22 +246,28 @@ public class MainActivity extends Activity {
     +"  •  siap WD "+money(o,"freeze_siap")+"\n"
     +"Paid: "+num(o,"paid")+"   Review: "+num(o,"review")+"   Gagal: "+num(o,"gagal")+"\n"
     +"Total tugas: "+num(o,"total")+"   Sukses: "+num(o,"sukses_pct")+"%\n"
+    +"Auto-WD: "+(o.optBoolean("auto_wd")?"ON":"OFF")+" — "+o.optString("wd_status","")
+    +"\nToken: "+(o.optBoolean("pr_enabled",true)?"AKTIF":"NONAKTIF")
+    +(o.optString("error","").isEmpty()?"":"\n⚠ "+o.optString("error"));
+   String igtxt="Akun: "+(o.optString("username").isEmpty()?"-":"@"+o.optString("username"))
+    +"  •  profil "+o.optString("profile","utama")+"\n"
+    +"Sesi IG: "+o.optString("session","-")+"\n"
     +"Budget follow: "+str(o,"budget_follow")+"/jam   like: "+str(o,"budget_like")+"/jam\n"
-    +"Auto-WD: "+(o.optBoolean("auto_wd")?"ON":"OFF")+" — "+o.optString("wd_status","")+"\n"
-    +"Sesi IG: "+o.optString("session","-")
+    +"Cookie: "+(o.optBoolean("ig_enabled",true)?"AKTIF":"NONAKTIF")
     +(o.optBoolean("suspended")?"\n⚠ AKUN IG SUSPEND — pindah profil sehat":"")
     +(o.optJSONArray("missing")!=null&&o.optJSONArray("missing").length()>0
-      ?"\n⚠ "+o.optJSONArray("missing").join(", ").replace("\"",""):"")
-    +(o.optString("error","").isEmpty()?"":"\n⚠ "+o.optString("error"));
+      ?"\n⚠ "+o.optJSONArray("missing").join(", ").replace("\"",""):"");
    String frz="Freeze tracker (24–48 jam, estimasi ledger)\nBeku: "+money(o,"freeze_beku")
     +"\nSiap WD: "+money(o,"freeze_siap")+"\nBerikutnya cair: "+o.optString("freeze_next","-");
    String sub=(o.optString("pr_username").isEmpty()?"":o.optString("pr_username")+" · ")
     +"profil "+o.optString("profile","utama")
     +(o.optString("username").isEmpty()?"":" · @"+o.optString("username"));
-   h.post(()->{dashBusy=false;dashView.setText(txt);wdBar.setProgress((int)pct);
+   h.post(()->{dashBusy=false;prView.setText(txt);igView.setText(igtxt);wdBar.setProgress((int)pct);
+    loadingSettings=true;swPrOn.setChecked(o.optBoolean("pr_enabled",true));
+    swIgOn.setChecked(o.optBoolean("ig_enabled",true));loadingSettings=false;
     freezeView.setText(frz);headerSub.setText(sub);
     getSharedPreferences("dash",0).edit().putString("txt",txt).putString("frz",frz)
-     .putString("sub",sub).putInt("pct",(int)pct).apply();});
+     .putString("sub",sub).putString("igtxt",igtxt).putInt("pct",(int)pct).apply();});
   }catch(Exception e){h.post(()->{dashBusy=false;
     dashView.setText("Dashboard gagal dimuat: "+e.getMessage());});}});}
  String num(JSONObject o,String k){return o.isNull(k)?"-":String.valueOf(o.opt(k));}
