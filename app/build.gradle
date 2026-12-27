@@ -1,0 +1,25 @@
+
+plugins{id 'com.android.application'; id 'com.chaquo.python'}
+android{
+ namespace 'id.cerminretak.prbot'
+ compileSdk 34
+ defaultConfig{
+  applicationId 'id.cerminretak.prbot'
+  minSdk 26
+  targetSdk 34
+  versionCode 1
+  versionName '1.0'
+  ndk{abiFilters 'arm64-v8a'}
+ }
+ signingConfigs{release{
+   storeFile file(System.getenv('KEYSTORE_PATH') ?: 'release.keystore')
+   storePassword System.getenv('KEYSTORE_PASSWORD')
+   keyAlias 'prbot'
+   keyPassword System.getenv('KEYSTORE_PASSWORD')
+ }}
+ buildTypes{release{signingConfig signingConfigs.release; minifyEnabled false}}
+ sourceSets{main{python.srcDir 'src/main/python'}}
+ compileOptions{sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17}
+}
+chaquopy{defaultConfig{version '3.12'}}
+dependencies{}

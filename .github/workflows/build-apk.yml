@@ -1,0 +1,45 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Signing keystore (tetap untuk semua upgrade)
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > release.keystore
+            echo "keystore dari secret (upgrade in-place)"
+          else
+            keytool -genkeypair -v -keystore release.keystore -alias prbot \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KEYSTORE_PASSWORD" -keypass "$KEYSTORE_PASSWORD" \
+              -dname "CN=Cermin Retak, O=prbot, C=ID"
+            echo "keystore BARU dibuat (v1)"
+          fi
+          keytool -list -v -keystore release.keystore -alias prbot -storepass "$KEYSTORE_PASSWORD" | grep -E "SHA256:|Owner:" | tee signing-fingerprint.txt
+      - name: Build release APK
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/release.keystore
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: gradle assembleRelease --no-daemon
+      - name: Verify package
+        run: |
+          APK=$(find app/build/outputs/apk/release -name '*.apk' | head -1)
+          echo "$APK"; cp "$APK" prbot.apk
+          $ANDROID_HOME/build-tools/34.0.0/aapt dump badging prbot.apk | head -5 || true
+          $ANDROID_HOME/build-tools/34.0.0/apksigner verify --print-certs prbot.apk | head -10 || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prbot-apk
+          path: |
+            prbot.apk
+            signing-fingerprint.txt
+            release.keystore
