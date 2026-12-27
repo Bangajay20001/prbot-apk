@@ -928,7 +928,7 @@ def _today_task_stats(force: bool = False) -> dict | None:
                 or (data.get("review") == 0
                     and data.get("total_all") is None)):
             try:
-                _, hist = pr.history(limit=500, timeout=5)
+                _, hist = pr.history(limit=2000, timeout=8)
                 items = _extract_history_items(hist)
                 global _LAST_STATS_DEBUG
                 _LAST_STATS_DEBUG = _stats_debug_text(summ, items)
@@ -950,7 +950,7 @@ def _today_task_stats(force: bool = False) -> dict | None:
                 pass
         if data is None:
             try:
-                _, hist = pr.history(limit=500, timeout=5)
+                _, hist = pr.history(limit=2000, timeout=8)
                 data = _count_history_today(
                     _extract_history_items(hist))
                 if data:

@@ -103,6 +103,8 @@ def dashboard_json(files_dir):
            "total_earned": None, "freeze_beku": None,
            "freeze_siap": None, "freeze_next": "",
            "session": "", "auto_wd": False, "suspended": False,
+           "hari_ini": None, "progress": None, "unknown": None,
+           "sumber": "", "sinkron": "", "truncated": False,
            "wd_status": "", "pr_enabled": True, "ig_enabled": True}
     try:
         _st0 = bot.load_state()
@@ -158,6 +160,21 @@ def dashboard_json(files_dir):
             out["review"] = stats.get("review")
             out["gagal"] = stats.get("gagal")
             out["total"] = stats.get("total_all", stats.get("total"))
+            out["hari_ini"] = stats.get("total")
+            out["progress"] = stats.get("progress")
+            out["sumber"] = stats.get("sumber") or "server"
+            import datetime as _dt
+            out["sinkron"] = _dt.datetime.now(
+                _dt.timezone(_dt.timedelta(hours=7))).strftime("%H:%M:%S")
+            if None not in (out["total"], out["paid"]):
+                out["unknown"] = max(0, int(out["total"]) - int(out["paid"])
+                    - int(out["review"] or 0) - int(out["gagal"] or 0)
+                    - int(out["progress"] or 0))
+            out["truncated"] = bool(out["total"] and int(out["total"]) >= 2000)
+            if out["paid"] is not None and out["gagal"] is not None:
+                _d = int(out["paid"]) + int(out["gagal"])
+                if _d:
+                    out["sukses_pct"] = round(100 * int(out["paid"]) / _d)
         except SystemExit as e:
             out["error"] = str(e)
         except Exception as e:

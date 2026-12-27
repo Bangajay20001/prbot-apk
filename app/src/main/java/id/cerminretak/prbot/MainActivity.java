@@ -11,7 +11,7 @@ public class MainActivity extends Activity {
  ProgressBar wdBar; Handler h=new Handler(Looper.getMainLooper());
  LinearLayout[] panels=new LinearLayout[4]; Button[] navBtns=new Button[4];
  Button[] speedBtns=new Button[4]; Button[] modeBtns=new Button[3];
- int speedIdx=1, modeIdx=0, curPanel=0, logFilter=0; LinearLayout logCards; TextView logSummary; Button[] logFilterBtns=new Button[3]; java.util.List<String[]> logEntries=new java.util.ArrayList<>(); boolean running=false, loadingSettings=false, dashBusy=false; long lastDash=0,lastLogLen=-1; TextView step1Status,step2Status;
+ int speedIdx=1, modeIdx=0, curPanel=0, logFilter=0; LinearLayout logCards; TextView logSummary; Button[] logFilterBtns=new Button[3]; java.util.List<String[]> logEntries=new java.util.ArrayList<>(); boolean running=false, loadingSettings=false, dashBusy=false; long lastDash=0,lastLogLen=-1; TextView step1Status,step2Status; TextView[] statCards=new TextView[4]; TextView[] statCardsDash=new TextView[4];
  String[] speedNames={"Kilat","Brutal","Cepat","Aman"};
  String[] modeNames={"Mix","Follow","Like"};
  int dp(int v){return (int)(v*getResources().getDisplayMetrics().density);}
@@ -30,6 +30,23 @@ public class MainActivity extends Activity {
   parent.addView(r);}
  void paintSeg(Button[] btns,int sel){for(int i=0;i<btns.length;i++)
   btns[i].setBackgroundColor(i==sel?0xFF7C3AED:0xFF1E293B);}
+
+ LinearLayout statRow(TextView[] cards){
+  LinearLayout r=new LinearLayout(this);r.setOrientation(0);
+  String[] labels={"PAID\n(total)","REVIEW","TOTAL\nTUGAS","HARI INI"};
+  int[] cols={0xFF0C2A1E,0xFF2A2410,0xFF0F2A44,0xFF2A1030};
+  for(int i=0;i<4;i++){cards[i]=tv(labels[i]+"\n-",13,Color.WHITE,true);
+   cards[i].setGravity(17);cards[i].setBackgroundColor(cols[i]);
+   cards[i].setPadding(dp(4),dp(10),dp(4),dp(10));
+   LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-2,1);
+   lp.setMargins(dp(2),dp(4),dp(2),dp(4));r.addView(cards[i],lp);}
+  return r;}
+ void paintStatCards(JSONObject o){
+  String[] labels={"PAID\n(total)","REVIEW","TOTAL\nTUGAS","HARI INI"};
+  String[] keys={"paid","review","total","hari_ini"};
+  for(int i=0;i<4;i++){String v=labels[i]+"\n"+num(o,keys[i]);
+   if(statCards[i]!=null)statCards[i].setText(v);
+   if(statCardsDash[i]!=null)statCardsDash[i].setText(v);}}
  String py(String fn,Object... args){try{if(!Python.isStarted())Python.start(new AndroidPlatform(this));
    return Python.getInstance().getModule("bot_bridge")
    .callAttr(fn,args).toString();}catch(Exception e){return "Gagal: "+e.getMessage();}}
@@ -62,6 +79,7 @@ public class MainActivity extends Activity {
   prView=tv("Memuat saldo…",15,Color.WHITE,false);
   prView.setBackgroundColor(0xFF0F2A44);prView.setPadding(dp(14),dp(12),dp(14),dp(12));
   d.addView(prView);
+  d.addView(statRow(statCardsDash));
   swPrOn=sw("Token pr.social AKTIF",true);d.addView(swPrOn);
   d.addView(tv("\nSPACE INSTAGRAM",13,0xFFF472B6,true));
   igView=tv("Memuat sesi IG…",15,Color.WHITE,false);
@@ -88,6 +106,7 @@ public class MainActivity extends Activity {
   LinearLayout lg=panels[1];
   lg.addView(tv("Aktivitas Bot",22,Color.WHITE,true));
   lg.addView(tv("Terbaru di atas • ketuk filter buat saring",12,0xFF94A3B8,false));
+  lg.addView(statRow(statCards));
   logSummary=tv("Belum ada aktivitas",13,Color.WHITE,true);
   logSummary.setBackgroundColor(0xFF111C30);logSummary.setPadding(dp(14),dp(12),dp(14),dp(12));
   lg.addView(logSummary);
@@ -251,8 +270,13 @@ public class MainActivity extends Activity {
    String txt="Saldo: "+bal+"  (target WD $0.10 USDT BEP20)\n"
     +"Total earned: "+money(o,"total_earned")+"  •  beku "+money(o,"freeze_beku")
     +"  •  siap WD "+money(o,"freeze_siap")+"\n"
-    +"Paid: "+num(o,"paid")+"   Review: "+num(o,"review")+"   Gagal: "+num(o,"gagal")+"\n"
-    +"Total tugas: "+num(o,"total")+"   Sukses: "+num(o,"sukses_pct")+"%\n"
+    +"Paid (total): "+num(o,"paid")+"   Review: "+num(o,"review")+"   Gagal: "+num(o,"gagal")+"\n"
+    +"Total tugas: "+num(o,"total")+"   Hari ini: "+num(o,"hari_ini")
+    +"   Proses: "+num(o,"progress")+"   Tak dikenal: "+num(o,"unknown")+"\n"
+    +"Sukses: "+num(o,"sukses_pct")+"%  •  sumber: "
+    +(o.optString("sumber","").equals("ledger")?"ledger lokal — server gagal":"sinkron web")
+    +(o.optString("sinkron","").isEmpty()?"":" "+o.optString("sinkron")+" WIB")
+    +(o.optBoolean("truncated")?"\n⚠ history mungkin kepotong, angka bisa kurang dari web":"")+"\n"
     +"Auto-WD: "+(o.optBoolean("auto_wd")?"ON":"OFF")+" — "+o.optString("wd_status","")
     +"\nToken: "+(o.optBoolean("pr_enabled",true)?"AKTIF":"NONAKTIF")
     +(o.optString("error","").isEmpty()?"":"\n⚠ "+o.optString("error"));
@@ -269,7 +293,7 @@ public class MainActivity extends Activity {
    String sub=(o.optString("pr_username").isEmpty()?"":o.optString("pr_username")+" · ")
     +"profil "+o.optString("profile","utama")
     +(o.optString("username").isEmpty()?"":" · @"+o.optString("username"));
-   h.post(()->{dashBusy=false;prView.setText(txt);igView.setText(igtxt);wdBar.setProgress((int)pct);
+   h.post(()->{dashBusy=false;paintStatCards(o);prView.setText(txt);igView.setText(igtxt);wdBar.setProgress((int)pct);
     loadingSettings=true;swPrOn.setChecked(o.optBoolean("pr_enabled",true));
     swIgOn.setChecked(o.optBoolean("ig_enabled",true));loadingSettings=false;
     freezeView.setText(frz);headerSub.setText(sub);
