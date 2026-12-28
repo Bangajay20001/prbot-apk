@@ -124,7 +124,11 @@ def dashboard_json(files_dir):
            "session": "", "auto_wd": False, "suspended": False,
            "hari_ini": None, "progress": None, "unknown": None,
            "sumber": "", "sinkron": "", "truncated": False,
-           "wd_status": "", "pr_enabled": True, "ig_enabled": True}
+           "wd_status": "", "pr_enabled": True, "ig_enabled": True,
+           "hari_ini_reward": None, "kemarin_reward": None,
+           "pct_vs_kemarin": None, "pending_review_usd": None,
+           "total_ditarik": None, "jumlah_wd": None,
+           "paused": (Path(files_dir) / "pause.flag").exists()}
     try:
         _st0 = bot.load_state()
         out["pr_enabled"] = bool(_st0.get("pr_enabled", True))
@@ -162,6 +166,15 @@ def dashboard_json(files_dir):
         tot = ls["sukses"] + ls["gagal"]
         if tot:
             out["sukses_pct"] = round(100 * ls["sukses"] / tot)
+        out["hari_ini_reward"] = round(ls.get("reward_hari") or 0, 4)
+        out["kemarin_reward"] = round(ls.get("reward_kemarin") or 0, 4)
+        if ls.get("reward_kemarin"):
+            out["pct_vs_kemarin"] = round(
+                100 * ((ls["reward_hari"] or 0)
+                       - ls["reward_kemarin"]) / ls["reward_kemarin"])
+        out["total_ditarik"] = round(ls.get("total_ditarik") or 0, 4)
+        out["jumlah_wd"] = int(ls.get("jumlah_wd") or 0)
+        out["_ledger_reward"] = ls.get("reward") or 0
     except Exception:
         pass
     if not out["missing"] or (cfg.get("PR_TOKEN") or cfg.get("PR_COOKIE")):
@@ -174,8 +187,13 @@ def dashboard_json(files_dir):
             try:
                 _, summ = pr.summary()
                 out["total_earned"] = bot._total_earned(summ)
+                _pend = bot._pending_estimasi(
+                    out.pop("_ledger_reward", 0), out["total_earned"])
+                out["pending_review_usd"] = (
+                    round(_pend, 4) if _pend is not None else None)
             except Exception:
                 pass
+            out.pop("_ledger_reward", None)
             stats = bot._today_task_stats(force=True) or {}
             out["paid"] = stats.get("paid")
             out["review"] = stats.get("review")
@@ -200,12 +218,14 @@ def dashboard_json(files_dir):
             out["error"] = str(e)
         except Exception as e:
             out["error"] = f"cek server gagal: {type(e).__name__}"
+    out.pop("_ledger_reward", None)
     return json.dumps(out)
 
 def run_bot(files_dir, jeda_min, jeda_max, mode,
             brutal=True, tanpa_like=False, manasin=True, auto_wd=True):
     bot = _bind(files_dir)
     bot.STOP_FILE = Path(files_dir) / "stop.flag"
+    bot.PAUSE_FILE = Path(files_dir) / "pause.flag"
     try:
         bot.STOP_FILE.unlink()
     except Exception:
@@ -466,3 +486,280 @@ def withdraw_now(files_dir):
         return f"Withdraw gagal: {e}"
     except Exception as e:
         return f"Withdraw gagal: {type(e).__name__}: {e}"
+
+# ---------- v2.0: fitur zip PR-SOCIAL-Minimal-UI (data nyata) ----------
+def pause_worker(files_dir):
+    Path(files_dir).mkdir(parents=True, exist_ok=True)
+    (Path(files_dir) / "pause.flag").write_text("pause")
+    return ("Worker PAUSE: tugas berjalan diselesaikan dulu, "
+            "grind dijeda, service tetap hidup")
+
+def resume_worker(files_dir):
+    try:
+        (Path(files_dir) / "pause.flag").unlink()
+    except Exception:
+        pass
+    return "Worker RESUME: grind lanjut"
+
+def _ledger_rows(bot, limit=300):
+    rows = []
+    try:
+        lines = bot.ledger_file().read_text(
+            encoding="utf-8", errors="replace").splitlines()
+    except Exception:
+        lines = []
+    for line in lines[-limit:]:
+        try:
+            e = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(e, dict):
+            rows.append(e)
+    return rows
+
+def _history_row(e):
+    ev = str(e.get("event") or "")
+    tid = e.get("task_id") or e.get("order_id") or "-"
+    user = e.get("username") or e.get("target") or ""
+    act = e.get("action") or ("follow" if "follow" in ev else
+                              "like" if "like" in ev else "")
+    if ev in ("web_checked", "web_proof_submitted", "checked"):
+        status, jenis = "Pending review", (act or "tugas")
+        aktivitas = f"Tugas {tid} terkirim verifikasi"
+    elif ev == "auto_wd_submitted":
+        status, jenis = "Berhasil", "withdraw"
+        aktivitas = "Withdraw terkirim"
+    elif ev in ("auto_wd_failed", "auto_wd_blocked_2fa"):
+        status, jenis = "Gagal", "withdraw"
+        aktivitas = "Withdraw gagal/diblokir"
+    elif ev == "ig_suspended":
+        status, jenis = "Gagal", "akun"
+        aktivitas = "Akun IG terdeteksi SUSPEND"
+    elif ev in ("web_action_failed", "web_check_unresolved",
+                "action_failed", "ig_blocked", "web_ig_blocked",
+                "get_order_error", "web_start_failed",
+                "web_lookup_429", "web_proof_failed"):
+        status, jenis = "Gagal", (act or "tugas")
+        aktivitas = f"Tugas {tid} gagal ({ev})"
+    else:
+        status, jenis = "Info", (act or "sistem")
+        aktivitas = ev or "aktivitas"
+    if user:
+        aktivitas += f" @{str(user).lstrip('@')}"
+    rew = e.get("reward")
+    if rew is None:
+        rew = e.get("amount")
+    return {"aktivitas": aktivitas, "jenis": jenis,
+            "waktu": str(e.get("ts") or ""), "status": status,
+            "reward": float(rew or 0), "task_id": tid,
+            "username": str(user), "event": ev}
+
+def history_json(files_dir, status_filter="semua", query=""):
+    bot = _bind(files_dir); bot._config_cache = None
+    rows = [_history_row(e) for e in _ledger_rows(bot)]
+    rows.reverse()  # terbaru di atas
+    f = str(status_filter or "semua").lower()
+    q = str(query or "").lower()
+    out = []
+    for r in rows:
+        if f == "berhasil" and r["status"] != "Berhasil":
+            continue
+        if f == "pending" and not r["status"].startswith("Pending"):
+            continue
+        if f == "gagal" and r["status"] != "Gagal":
+            continue
+        if q and q not in (r["aktivitas"] + " " + r["jenis"] + " "
+                           + str(r["task_id"]) + " "
+                           + r["username"]).lower():
+            continue
+        out.append(r)
+    ls = bot._ledger_stats()
+    return json.dumps({
+        "rows": out[:200], "total": len(out),
+        "sumber": "ledger lokal bot (catatan sendiri)",
+        "total_ditarik": round(ls.get("total_ditarik") or 0, 4),
+        "jumlah_wd": int(ls.get("jumlah_wd") or 0)})
+
+def export_csv(files_dir):
+    """CSV riwayat beneran dari ledger; Java menulis ke Download
+    + share. Return JSON {filename, csv, rows}."""
+    import csv as _csv, io as _io, datetime as _dt
+    data = json.loads(history_json(files_dir, "semua", ""))
+    buf = _io.StringIO(); w = _csv.writer(buf)
+    w.writerow(["aktivitas", "jenis", "waktu", "status", "reward",
+                "task_id", "username"])
+    for r in data["rows"]:
+        w.writerow([r["aktivitas"], r["jenis"], r["waktu"],
+                    r["status"], r["reward"], r["task_id"],
+                    r["username"]])
+    name = "prbot-riwayat-" + _dt.datetime.now().strftime(
+        "%Y%m%d-%H%M%S") + ".csv"
+    return json.dumps({"filename": name, "csv": buf.getvalue(),
+                       "rows": len(data["rows"])})
+
+def queue_json(files_dir, action_filter="semua", query=""):
+    """Antrean Task Center: tugas IG nyata dari server, read-only.
+    Bot yang ambil sesuai mode (slot rebutan, ambil manual rawan
+    hangus). Filter Semua/Follow/Like/Pending + search."""
+    bot = _bind(files_dir); bot._config_cache = None
+    cfg = bot.load_config()
+    if not (cfg.get("PR_TOKEN") or cfg.get("PR_COOKIE")):
+        return json.dumps({"tasks": [], "counts": {},
+                           "error": "Token pr.social belum diisi "
+                                    "(Saldo & Akun, Langkah 1)"})
+    try:
+        status, tasks, counts = bot._fetch_available(bot.PrWeb())
+    except SystemExit as e:
+        return json.dumps({"tasks": [], "counts": {},
+                           "error": str(e)})
+    except Exception as e:
+        return json.dumps({"tasks": [], "counts": {},
+                           "error": f"ambil antrean gagal: "
+                                    f"{type(e).__name__}"})
+    f = str(action_filter or "semua").lower()
+    q = str(query or "").lower()
+    out = []
+    for t in tasks:
+        act = str(t.get("action") or t.get("type") or "").lower()
+        if "follow" in act:
+            act = "follow"
+        elif "like" in act:
+            act = "like"
+        user = str(t.get("username") or t.get("target_username")
+                   or t.get("target") or "")
+        row = {"id": t.get("id"), "action": act or "tugas",
+               "username": user,
+               "reward": bot._reward(t),
+               "url": bot._task_url(t),
+               "status": "Tersedia"}
+        if f in ("follow", "like") and row["action"] != f:
+            continue
+        if f == "pending":
+            continue  # antrean server = tersedia; pending di Riwayat
+        if q and q not in (str(row["id"]) + " " + user + " "
+                           + row["action"]).lower():
+            continue
+        out.append(row)
+    return json.dumps({"tasks": out[:100], "counts": counts or {},
+                       "total": len(out), "http": status,
+                       "error": "" if status == 200 else
+                       f"server HTTP {status}"})
+
+def alerts_json(files_dir):
+    """Pusat alert: crash/suspend/cooldown/WD/pause/sesi."""
+    bot = _bind(files_dir); bot._config_cache = None
+    alerts = []
+    try:
+        crash = Path(files_dir) / "crash.log"
+        if crash.exists() and crash.stat().st_size:
+            tail = crash.read_text(
+                encoding="utf-8", errors="replace")[-2000:]
+            last = [x for x in tail.splitlines() if x.strip()]
+            alerts.append({"level": "error", "title": "Crash terakhir",
+                           "detail": last[-1][:200] if last else ""})
+    except Exception:
+        pass
+    try:
+        susp = bot._suspended_info()
+        if susp:
+            alerts.append({"level": "error",
+                           "title": "Akun IG SUSPEND",
+                           "detail": str(susp.get("reason") or "")[:200]})
+    except Exception:
+        pass
+    if (Path(files_dir) / "pause.flag").exists():
+        alerts.append({"level": "warn", "title": "Worker PAUSE",
+                       "detail": "Grind dijeda, tekan Resume"})
+    try:
+        wd = bot._wd_status_line()
+        if any(k in wd for k in ("cooldown", "pending", "diblokir",
+                                 "gagal", "tidak tahu")):
+            alerts.append({"level": "warn", "title": "Auto-WD",
+                           "detail": wd})
+        st = bot.load_state()
+        pend = st.get("wd_pending")
+        if isinstance(pend, dict) and pend.get("amount") is not None:
+            alerts.append({"level": "info", "title": "WD pending",
+                           "detail": f"${float(pend['amount']):.4f} "
+                                     "terkirim, menunggu paid"})
+    except Exception:
+        pass
+    try:
+        sess = bot._session_status_line()
+        if sess and not any(k in sess.lower()
+                            for k in ("sehat", "hidup", "ok")):
+            alerts.append({"level": "warn", "title": "Sesi IG",
+                           "detail": sess[:200]})
+    except Exception:
+        pass
+    miss = _missing(bot.load_config())
+    if miss:
+        alerts.append({"level": "warn", "title": "Setup belum lengkap",
+                       "detail": "; ".join(miss)})
+    return json.dumps({"alerts": alerts, "count": len(alerts)})
+
+def worker_json(files_dir, running=False, notif=True, battery=True):
+    """Worker Monitor komponen status asli (bukan Ready palsu)."""
+    import time as _time
+    bot = _bind(files_dir); bot._config_cache = None
+    bot.PAUSE_FILE = Path(files_dir) / "pause.flag"
+    paused = bot._pause_requested()
+    ws = {}
+    try:
+        ws = json.loads((bot._runs_dir() / "worker.json").read_text())
+    except Exception:
+        ws = {}
+    try:
+        status = json.loads(bot_status(files_dir))
+    except Exception:
+        status = {}
+    ls = bot._ledger_stats()
+    rows = _ledger_rows(bot, limit=100)
+    last_ok = next((e for e in reversed(rows)
+                    if str(e.get("event")) in bot._LEDGER_OK), None)
+    started = ws.get("started_ts")
+    uptime = int(_time.time() - started) if started and running else 0
+    st = bot.load_state()
+    try:
+        bf = bot._action_budget(st, "follow")
+        bl = bot._action_budget(st, "like")
+        budget = f"follow {bf['used']}/{bf['cap']} • like {bl['used']}/{bl['cap']}"
+    except Exception:
+        budget = "-"
+    comps = [
+        {"name": "Perangkat / service background",
+         "status": "Paused" if paused and running else
+                   "Running" if running else "Berhenti",
+         "detail": status.get("detail") or
+                   ("aktivitas terakhir " + status.get("at", "-")
+                    if status.get("at") else "belum jalan")},
+        {"name": "Task dispatcher (antrean)",
+         "status": "Ready" if not _missing(bot.load_config())
+                   else "Setup kurang",
+         "detail": "budget " + budget},
+        {"name": "Verification api-check",
+         "status": "Ready" if last_ok else "Belum ada bukti",
+         "detail": ("terakhir " + str(last_ok.get("ts") or "")[:19]
+                    if last_ok else "belum ada tugas terkirim")},
+        {"name": "Report / Auto-WD",
+         "status": "ON" if bot._wd_config()["enabled"] else "OFF",
+         "detail": bot._wd_status_line()},
+        {"name": "Izin background",
+         "status": "Ready" if (notif and battery) else "Perlu izin",
+         "detail": f"notifikasi {'aktif' if notif else 'MATI'} • "
+                   f"battery {'tidak dibatasi' if battery else 'DIBATASI'}"},
+    ]
+    return json.dumps({
+        "running": bool(running), "paused": paused,
+        "state": "Paused" if paused and running else
+                 "Running" if running else "Berhenti",
+        "sukses_sesi": ws.get("sukses_sesi", 0),
+        "gagal_sesi": ws.get("gagal_sesi", 0),
+        "reward_sesi": ws.get("reward_sesi", 0),
+        "percobaan": ws.get("percobaan", 0),
+        "uptime_s": uptime, "started_ts": started,
+        "last_outcome": ws.get("last_outcome", ""),
+        "profile": bot.active_profile(),
+        "sukses_total": ls.get("sukses", 0),
+        "gagal_total": ls.get("gagal", 0),
+        "components": comps})

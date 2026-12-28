@@ -97,6 +97,7 @@ PROFILES_DIR = HERE / "profiles"
 ACTIVE_PROFILE_FILE = PROFILES_DIR / "active.txt"
 DEFAULT_PROFILE = "utama"
 STOP_FILE = None  # APK: file flag tombol STOP (None di Termux)
+PAUSE_FILE = None  # APK v2.0: pause.flag worker (beda dari STOP)
 
 def _stop_requested() -> bool:
     try:
@@ -107,6 +108,25 @@ def _stop_requested() -> bool:
 def _check_stop() -> None:
     if _stop_requested():
         raise KeyboardInterrupt("STOP dari aplikasi")
+
+def _pause_requested() -> bool:
+    try:
+        return bool(PAUSE_FILE and Path(PAUSE_FILE).exists())
+    except Exception:
+        return False
+
+def _wait_if_paused() -> None:
+    """Pause beneran v2.0: tugas berjalan diselesaikan dulu, lalu
+    grind menunggu di sini (service tetap hidup) sampai Resume
+    menghapus pause.flag. STOP tetap menang di tengah pause."""
+    if not _pause_requested():
+        return
+    log("worker PAUSE: grind dijeda, service tetap hidup. "
+        "Tekan Resume buat lanjut, STOP buat berhenti bersih.")
+    while _pause_requested():
+        _check_stop()
+        time.sleep(2)
+    log("worker RESUME: grind lanjut")
 
 
 def _clean_profile_name(name: str) -> str:
@@ -426,8 +446,13 @@ def _ledger_stats() -> dict:
         return _LEDGER_CACHE["stats"]
     st = {"sukses": 0, "gagal": 0, "reward": 0.0,
           "sukses_hari": 0, "gagal_hari": 0, "reward_hari": 0.0,
+          "reward_kemarin": 0.0, "sukses_kemarin": 0,
+          "total_ditarik": 0.0, "jumlah_wd": 0,
           "wd_terakhir": None}
-    today = datetime.now(timezone.utc).astimezone().date().isoformat()
+    _today_d = datetime.now(timezone.utc).astimezone().date()
+    today = _today_d.isoformat()
+    from datetime import timedelta as _td
+    kemarin = (_today_d - _td(days=1)).isoformat()
     try:
         lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
@@ -462,6 +487,9 @@ def _ledger_stats() -> dict:
             if hari == today:
                 st["sukses_hari"] += 1
                 st["reward_hari"] += rew
+            elif hari == kemarin:
+                st["sukses_kemarin"] += 1
+                st["reward_kemarin"] += rew
         elif ev in _LEDGER_FAIL:
             st["gagal"] += 1
             if hari == today:
@@ -469,6 +497,10 @@ def _ledger_stats() -> dict:
         elif ev in ("auto_wd_submitted", "auto_wd_failed",
                     "auto_wd_blocked_2fa"):
             st["wd_terakhir"] = e
+            if ev == "auto_wd_submitted":
+                # total_ditarik: catatan bot sendiri (estimasi ledger)
+                st["total_ditarik"] += _fnum(e.get("amount")) or 0.0
+                st["jumlah_wd"] += 1
     _LEDGER_CACHE["key"] = (str(f), mtime)
     _LEDGER_CACHE["mtime"] = mtime
     _LEDGER_CACHE["stats"] = st
@@ -5663,6 +5695,7 @@ def _sleep_countdown(seconds: float, label: str) -> None:
         _last_log = left
         while left > 0:
             _check_stop()
+            _wait_if_paused()  # pause tidak memakan sisa jeda
             step = min(2.0, left)
             time.sleep(step)
             left -= step
@@ -5688,6 +5721,9 @@ def _sleep_countdown(seconds: float, label: str) -> None:
                 f"sisa {int(left) // 60}m{int(left) % 60:02d}d   ")
             sys.stdout.flush()
             _check_stop()
+            if _pause_requested():
+                _wait_if_paused()
+                start = time.monotonic() - elapsed
             time.sleep(min(1.0, left))
     finally:
         sys.stdout.write("\r" + " " * (term_cols() - 1) + "\r")
@@ -5832,6 +5868,26 @@ def cmd_run_loop(args) -> int:
     return 0 if done else 2
 
 
+def _write_worker_state(sukses=0, gagal=0, reward=0.0, percobaan=0,
+                        started_ts=None, outcome="") -> None:
+    """v2.0 Worker Monitor: status sesi asli ke runs/worker.json,
+    dibaca bridge worker_json. Bukan angka contoh."""
+    try:
+        f = _runs_dir() / "worker.json"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps({
+            "sukses_sesi": int(sukses), "gagal_sesi": int(gagal),
+            "reward_sesi": round(float(reward or 0), 4),
+            "percobaan": int(percobaan),
+            "started_ts": started_ts,
+            "updated_ts": time.time(),
+            "paused": _pause_requested(),
+            "last_outcome": str(outcome or ""),
+            "profile": active_profile()}), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def cmd_auto(args) -> int:
     """FULL AUTO: loop tanpa batas sampai Ctrl+C (atau --max N).
 
@@ -5865,6 +5921,9 @@ def cmd_auto(args) -> int:
     except Exception:
         _thr0 = None
     session = SessionStats(wd_threshold=_thr0)
+    _session_started_ts = time.time()
+    _write_worker_state(started_ts=_session_started_ts,
+                        outcome="mulai")
     try:
         _bal0 = _log_balance()
         if _bal0 is not None:
@@ -5908,6 +5967,9 @@ def cmd_auto(args) -> int:
     try:
         while True:
             _check_stop()
+            _wait_if_paused()
+            _write_worker_state(sukses, gagal, reward, percobaan,
+                                _session_started_ts)
             if max_n and percobaan >= max_n:
                 break
             if time.monotonic() - last_health >= 1800:  # 30 menit

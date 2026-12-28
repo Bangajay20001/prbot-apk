@@ -2,7 +2,7 @@ package id.cerminretak.prbot;
 import android.app.*; import android.content.*; import android.os.*;
 import com.chaquo.python.*; import com.chaquo.python.android.AndroidPlatform;
 import java.io.*;
-/** v1.8 background fix:
+/** v2.0 pause/resume + v1.8 background fix:
  * - Swipe tutup app / onDestroy TIDAK menulis stop.flag (itu biang mati v1.7).
  * - stop.flag hanya dari tombol STOP / notifikasi STOP.
  * - START_STICKY + restart terjadwal kalau dibunuh sistem, setting terakhir
@@ -43,6 +43,11 @@ public class BotService extends Service {
   Intent stopI=new Intent(this,BotService.class);stopI.setAction("STOP");
   PendingIntent pi=PendingIntent.getService(this,2,stopI,
    PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
+  boolean paused=new File(getFilesDir(),"pause.flag").exists();
+  Intent pauseI=new Intent(this,BotService.class);
+  pauseI.setAction(paused?"RESUME":"PAUSE");
+  PendingIntent pp=PendingIntent.getService(this,4,pauseI,
+   PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
   Intent openI=new Intent(this,MainActivity.class);
   PendingIntent po=PendingIntent.getActivity(this,3,openI,
    PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
@@ -51,10 +56,24 @@ public class BotService extends Service {
    .setContentText(text)
    .setSmallIcon(android.R.drawable.stat_notify_sync).setContentIntent(po)
    .setOngoing(true)
+   .addAction(android.R.drawable.ic_media_pause,
+    paused?"RESUME":"PAUSE",pp)
    .addAction(android.R.drawable.ic_media_pause,"STOP",pi).build();}
 
  public int onStartCommand(Intent intent,int flags,int startId){
   String action=intent!=null?intent.getAction():null;
+  if("PAUSE".equals(action)){
+   try{new FileWriter(new File(getFilesDir(),"pause.flag")).close();}
+   catch(Exception ignored){}
+   if(RUNNING)startForeground(1,buildNotif(
+    "Worker PAUSE — grind dijeda, RESUME buat lanjut"));
+   return START_STICKY;}
+  if("RESUME".equals(action)){
+   try{new File(getFilesDir(),"pause.flag").delete();}
+   catch(Exception ignored){}
+   if(RUNNING)startForeground(1,buildNotif(
+    "Worker RESUME — grind lanjut di background"));
+   return START_STICKY;}
   if("STOP".equals(action)){
    prefs().edit().putBoolean("desired",false).apply();
    cancelRestart();
@@ -66,6 +85,10 @@ public class BotService extends Service {
   SharedPreferences p=prefs();
   boolean explicitStart=intent!=null&&intent.hasExtra("jedaMin");
   if(explicitStart){
+   // START eksplisit dari UI = mulai jalan, bukan pause sisa.
+   // Restart terjadwal/sistem tidak lewat sini, pause tetap persisten.
+   try{new File(getFilesDir(),"pause.flag").delete();}
+   catch(Exception ignored){}
    p.edit().putBoolean("desired",true)
     .putInt("jedaMin",intent.getIntExtra("jedaMin",15))
     .putInt("jedaMax",intent.getIntExtra("jedaMax",30))
