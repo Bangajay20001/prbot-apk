@@ -5345,6 +5345,83 @@ def _cleanup_pending(pr: "PrWeb", st: dict) -> bool:
     return True
 
 
+# ------------------------------------------------- v3.4 active task
+# Screenshot Ajayy 2026-12-29 06:37: start ditolak HTTP 400 "You
+# already have an active task" tapi log bilang "keduluan orang"
+# (kata "already" di daftar slot_gone), 5 kandidat dicoba sia-sia,
+# loop gagal tanpa henti. Yang ngeblokir tugas aktif akun sendiri
+# di server, bukan slot orang.
+
+_ACTIVE_STATUS = {"in_progress", "inprogress", "active", "started",
+                  "ongoing", "sedang_dikerjakan"}
+
+
+def _is_active_task_error(status: int, err: str, code: str = "") -> bool:
+    """Start ditolak karena akun ini masih punya tugas aktif."""
+    low = str(err or "").lower()
+    if str(code or "").upper() in ("ACTIVE_TASK", "TASK_ACTIVE",
+                                    "ALREADY_ACTIVE"):
+        return True
+    return status in (400, 409) and (
+        "already have an active task" in low
+        or ("active task" in low and "cancel" in low))
+
+
+def _is_slot_gone_error(status: int, err: str) -> bool:
+    """Slot tugas itu sendiri hilang/keduluan. Kata "already" polos
+    DICABUT (v3.4): dia juga ada di pesan active-task akun sendiri.
+    Hanya frasa spesifik soal tugasnya yang dihitung."""
+    low = str(err or "").lower()
+    return status in (400, 404, 409) and any(
+        k in low for k in
+        ("taken", "slot", "not available", "no longer",
+         "already taken", "already completed", "already finished",
+         "full", "limit reached", "exhausted"))
+
+
+def _server_active_task_ids(pr: "PrWeb") -> list:
+    """Id tugas in_progress akun ini menurut server (history),
+    bukan cuma catatan lokal. Tugas dari web manual/APK/run lama
+    sebelum config hilang tidak tercatat lokal tapi tetap
+    ngeblokir start. [] = tidak ketemu / history tidak terbaca."""
+    ids = []
+    for kwargs in ({"status": "in_progress", "limit": 20},
+                   {"limit": 100}):
+        try:
+            _status, hist = pr.history(**kwargs)
+        except Exception:
+            continue
+        for item in _extract_history_items(hist):
+            if _task_status_text(item) not in _ACTIVE_STATUS:
+                continue
+            tid = item.get("id") or item.get("task_id") or \
+                item.get("order_id") or item.get("assignment_id")
+            if tid is None and isinstance(item.get("task"), dict):
+                tid = item["task"].get("id")
+            if tid is not None and tid not in ids:
+                ids.append(tid)
+        if ids:
+            break
+    return ids
+
+
+def _free_server_active_slot(pr: "PrWeb", st: dict) -> tuple:
+    """Bebaskan slot: cari tugas aktif di server lalu cancel
+    terverifikasi. Return (bebas, ketemu). ketemu=False artinya
+    id aktif tidak ada di history -> cancel manual di my tasks,
+    jangan loop gagal."""
+    ids = _server_active_task_ids(pr)
+    if not ids:
+        return False, False
+    for tid in ids:
+        log(f"tugas aktif nyangkut di server id={tid} -> "
+            f"cancel terverifikasi dulu")
+        if not _cancel_or_record(pr, st, tid,
+                                 "active task nyangkut di server"):
+            return False, True
+    return True, True
+
+
 # ------------------------------------------------- brutal + awet
 # Tujuan: throughput maksimal TAPI akun/sesi awet berhari-hari.
 # Bukan istirahat panjang (ditolak Ajayy): pola burst manusiawi,
@@ -6038,7 +6115,8 @@ def _run_one_ig_detail(action_want: str,
                         tanpa_like: bool = False) -> tuple[int, str, float, float]:
     """Satu tugas jalur cookies. Return (rc, outcome, reward, wait_s).
     outcome: success|cookie_dead|suspended|blocked|cooldown|gap|
-    no_tasks|hourly_limit|network|endpoint|failed|pending_cancel.
+    no_tasks|hourly_limit|network|endpoint|failed|pending_cancel|
+    active_task.
     auto/run-loop untuk memutuskan tunggu/lanjut/berhenti tanpa
     menebak dari rc saja. Semua kegagalan setelah start tetap
     cancel terverifikasi (perilaku lama tidak berubah)."""
@@ -6274,6 +6352,7 @@ def _run_one_ig_detail(action_want: str,
                  + [t for t in tasks
                     if _norm_action(t) == "like"][:3])
     lookup_failures = 0
+    active_free_tried = False
     last_lookup_err = ""
     idx = 0
     while idx < len(cand_list):
@@ -6357,11 +6436,31 @@ def _run_one_ig_detail(action_want: str,
                 f"lain. {_suspend_suggestion()}. Earnings masa "
                 f"beku berisiko dikembalikan kalau permanen.")
             return 4, "suspended", 0.0, 0.0
-        slot_gone = status in (400, 404, 409) and any(
-            k in err.lower() for k in
-            ("taken", "slot", "not available", "no longer",
-             "already", "full", "limit reached", "exhausted"))
-        if slot_gone and idx < len(cand_list):
+        if _is_active_task_error(status, err,
+                                 str(started.get("code") or "")):
+            # Bukan keduluan orang: tugas aktif akun sendiri
+            # nyangkut di server. Bebaskan sekali, lalu coba
+            # kandidat yang sama lagi di putaran ini.
+            if not active_free_tried:
+                active_free_tried = True
+                bebas, ketemu = _free_server_active_slot(pr, st)
+                if bebas:
+                    log("slot bebas, coba start lagi")
+                    idx -= 1
+                    continue
+                if ketemu:
+                    log("STOP: tugas aktif di server belum "
+                        "terkonfirmasi cancel; tidak ambil tugas "
+                        "baru, dibersihkan run berikutnya")
+                    return 2, "pending_cancel", 0.0, 300.0
+            log(f"STOP: tugas aktif nyangkut di server "
+                f"(HTTP {status}: {err}) tapi id-nya tidak "
+                f"ketemu di history. Cancel manual di pr.social "
+                f"web -> my tasks -> tugas in_progress -> "
+                f"Cancel, lalu jalankan lagi. Tidak dihitung "
+                f"gagal tugas, tidak ada yang dibatalkan bot.")
+            return 2, "active_task", 0.0, 300.0
+        if _is_slot_gone_error(status, err) and idx < len(cand_list):
             log(f"slot tugas {task_id} keduluan orang ({err}), "
                 f"langsung coba kandidat berikutnya")
             continue
@@ -6845,6 +6944,11 @@ def cmd_run_loop(args) -> int:
             log(f"STOP loop: {outcome} (cooldown {int(wait)}s); "
                 f"pakai mode auto kalau mau lanjut sendiri sesudahnya")
             break
+        elif outcome == "active_task":
+            log("STOP loop: tugas aktif nyangkut di server, "
+                "cancel manual di my tasks dulu (bukan gagal "
+                "tugas, tidak ada yang dibatalkan bot)")
+            break
         elif outcome == "no_tasks":
             _wd_checkpoint(force=True)
             log("loop berhenti: " + (_LAST_NO_TASKS_REASON
@@ -6939,7 +7043,7 @@ def cmd_auto(args) -> int:
            load_state().get("tanpa_like") else ""))
     log(f"jeda antar tugas acak {lo}-{hi}s, "
         f"{'tanpa batas' if not max_n else f'maks {max_n} tugas'}, "
-        f"Ctrl+C berhenti bersih. Di Termux pakai termux-wake-lock "
+        f"STOP berhenti bersih. Di Termux pakai termux-wake-lock "
         f"biar HP tidak tidur.")
     if brutal_awet_enabled(args):
         log("mode Brutal+Awet ON: burst 8-12 tugas + micro-pause "
@@ -7108,6 +7212,19 @@ def cmd_auto(args) -> int:
                     f"({_LAST_NO_TASKS_REASON or 'alasan di log atas'}), "
                     f"cek lagi {int(tunggu)} detik")
                 _sleep_countdown(tunggu, "tunggu tugas baru")
+            elif outcome == "active_task":
+                # Bukan gagal tugas: tidak ada tugas dimulai /
+                # dibatalkan bot. Tunggu panjang lalu cek lagi,
+                # bukan loop gagal tanpa henti.
+                percobaan -= 1
+                gagal_beruntun = 0
+                tunggu = wait if wait > 0 else 300.0
+                log(f"tugas aktif nyangkut di server, cancel "
+                    f"manual di my tasks; cek lagi "
+                    f"{int(tunggu)} detik (tidak dihitung gagal)")
+                _wd_checkpoint()
+                _sleep_countdown(tunggu, "tunggu cancel manual "
+                                 "tugas aktif")
             elif outcome == "gap":
                 percobaan -= 1
                 _sleep_countdown(wait, "jeda minimum antar aksi")
@@ -7555,7 +7672,7 @@ def main() -> int:
                          "Like only menimpanya)")
     _add_action_mode_args(lp)
     ap = sub.add_parser("auto", help="FULL AUTO loop tanpa batas "
-                        "(Ctrl+C berhenti bersih)")
+                        "(STOP berhenti bersih)")
     ap.add_argument("--max", type=int, default=0,
                     help="batas tugas (default 0 = tanpa batas)")
     ap.add_argument("--jeda", type=parse_jeda, default=(120, 240),
