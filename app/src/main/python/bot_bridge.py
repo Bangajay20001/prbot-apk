@@ -137,6 +137,8 @@ def dashboard_json(files_dir):
         bl = bot._action_budget(st, "like")
         out["budget_follow"] = f"{bf['used']}/{bf['cap']}"
         out["budget_like"] = f"{bl['used']}/{bl['cap']}"
+        out["budget_follow_reset"] = int(bf.get("reset_in") or 0)
+        out["budget_like_reset"] = int(bl.get("reset_in") or 0)
     except Exception:
         pass
     try:
@@ -251,9 +253,11 @@ def run_bot(files_dir, jeda_min, jeda_max, mode,
         return 0
     except SystemExit as e:
         print(f"ERROR: {e}", flush=True)
+        _write_status(files_dir, "berhenti", str(e))
         return 2
     except Exception:
         print(traceback.format_exc(), flush=True)
+        _write_status(files_dir, "berhenti", "error, lihat log")
         return 1
 
 def _write_status(files_dir, state, detail=""):
@@ -261,7 +265,8 @@ def _write_status(files_dir, state, detail=""):
         import datetime as _dt
         (Path(files_dir)/"bot_status.json").write_text(json.dumps(
             {"state": state, "detail": detail,
-             "at": _dt.datetime.now().strftime("%H:%M:%S")}))
+             "at": _dt.datetime.now().strftime("%H:%M:%S"),
+             "ts": int(_dt.datetime.now().timestamp())}))
     except Exception:
         pass
 

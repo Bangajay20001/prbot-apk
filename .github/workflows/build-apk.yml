@@ -42,4 +42,3 @@ jobs:
           path: |
             prbot.apk
             signing-fingerprint.txt
-            release.keystore
