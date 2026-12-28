@@ -19,6 +19,7 @@ public class MainActivity extends Activity {
  TextView[] walletVals=new TextView[4],walletSubs=new TextView[4];
  TextView[] workerVals=new TextView[4],workerSubs=new TextView[4];
  TextView homeWorkerState,homeWorkerDetail,alertBadge,queueCount,histCount;
+ TextView modeChip,homeModeChip; Button queueExpandBtn; boolean queueExpanded=false; JSONArray queueCache;
  LinearLayout queuePreview,queueCards,workerCards,historyCards,recentCards;
  Button homePauseBtn,workerPauseBtn;
  Button[] queueFilterBtns=new Button[4],histFilterBtns=new Button[4];
@@ -95,6 +96,13 @@ public class MainActivity extends Activity {
   }catch(Exception e){return "Gagal: "+e.getMessage();}}
  void toast(String s){Toast.makeText(this,s,Toast.LENGTH_LONG).show();}
  void bg(Runnable r){new Thread(r).start();}
+ void updateModeChip(){String[] sp={"Kilat 5–15s","Brutal 15–30s","Cepat 45–90s","Aman 120–240s"};
+  String[] md={"Mix","Follow only","Like only"};
+  String t="MODE AKTIF: "+sp[speedIdx]+" • "+md[modeIdx]
+   +(swBrutal!=null&&swBrutal.isChecked()?" • Brutal+Awet":"")
+   +"  › ketuk buat ubah";
+  if(modeChip!=null)modeChip.setText(t);
+  if(homeModeChip!=null)homeModeChip.setText(t);}
 
  protected void onCreate(Bundle b){super.onCreate(b);
   LinearLayout root=col();root.setBackgroundColor(BG);
@@ -180,6 +188,10 @@ public class MainActivity extends Activity {
   stl.setMargins(dp(6),dp(6),0,dp(6));sr.addView(stop,stl);d.addView(sr);
   start.setOnClickListener(v->startBot());
   stop.setOnClickListener(v->stopBot());
+  homeModeChip=tv("MODE AKTIF: …",12,PURPLE,true);
+  homeModeChip.setBackground(round(0xFFEEF2FF,14,LINE));
+  homeModeChip.setPadding(dp(12),dp(10),dp(12),dp(10));
+  homeModeChip.setOnClickListener(v->showPanel(1));d.addView(homeModeChip);
   // stat 2x2
   String[] labels={"TOTAL SALDO","HARI INI","TASK SELESAI (PAID)","MENUNGGU REVIEW"};
   for(int rI=0;rI<2;rI++){LinearLayout r=row();
@@ -236,26 +248,11 @@ public class MainActivity extends Activity {
   r.setOnClickListener(act);parent.addView(r);return st;}
 
  void buildMode(LinearLayout d){
-  d.addView(tv("CONTROL CENTER  •  Workspace / Task Center",11,PURPLE,true));
-  screenHead(d,"Task Center","antrean IG nyata, bot yang ambil sesuai mode","☰");
-  queueCount=tv("Memuat antrean…",12,MUT,true);d.addView(queueCount);
-  LinearLayout qsr=row();
-  queueSearch=field("⌕ Cari task / akun / ID…",false);
-  qsr.addView(queueSearch,new LinearLayout.LayoutParams(0,-2,1));
-  Button qcari=btn("Cari",PURPLE,Color.WHITE);qsr.addView(qcari);d.addView(qsr);
-  qcari.setOnClickListener(v->{queueQuery=queueSearch.getText().toString()
-   .toLowerCase();refreshQueue();});
-  segRow(d,queueFilterBtns,new String[]{"Semua","Follow","Like","Pending"},
-   new View.OnClickListener[]{
-   v->{queueFilter=0;paintSeg(queueFilterBtns,0);refreshQueue();},
-   v->{queueFilter=1;paintSeg(queueFilterBtns,1);refreshQueue();},
-   v->{queueFilter=2;paintSeg(queueFilterBtns,2);refreshQueue();},
-   v->{queueFilter=3;paintSeg(queueFilterBtns,3);showPanel(3);
-       toast("Pending review ada di Riwayat");}});
-  paintSeg(queueFilterBtns,0);
-  queueCards=col();d.addView(queueCards);
-  d.addView(tv("Antrean read-only: slot direbut banyak bot, ambil manual "
-   +"rawan hangus. Bot ambil sendiri sesuai mode di bawah.",11,MUT,false));
+  d.addView(tv("CONTROL CENTER  •  Workspace / Mode & Task Center",11,PURPLE,true));
+  screenHead(d,"Mode & Task Center","mode di atas, antrean IG di bawah","☰");
+  modeChip=tv("MODE AKTIF: …",12,PURPLE,true);
+  modeChip.setBackground(round(0xFFEEF2FF,14,LINE));
+  modeChip.setPadding(dp(12),dp(10),dp(12),dp(10));d.addView(modeChip);
   section(d,"Mode & Kecepatan (tersimpan langsung)");
   section(d,"Kecepatan");
   segRow(d,speedBtns,new String[]{"Kilat\n5–15s","Brutal\n15–30s",
@@ -291,6 +288,30 @@ public class MainActivity extends Activity {
    "OFF = nonaktif, tidak dihapus",swPrOn);
   swIgOn=sw();toggleRow(c2,"Cookie Instagram",
    "OFF = nonaktif, tidak dihapus",swIgOn);
+  section(d,"Antrean task IG");
+  queueCount=tv("Memuat antrean…",12,MUT,true);d.addView(queueCount);
+  LinearLayout qsr=row();
+  queueSearch=field("⌕ Cari task / akun / ID…",false);
+  qsr.addView(queueSearch,new LinearLayout.LayoutParams(0,-2,1));
+  Button qcari=btn("Cari",PURPLE,Color.WHITE);qsr.addView(qcari);d.addView(qsr);
+  qcari.setOnClickListener(v->{queueQuery=queueSearch.getText().toString()
+   .toLowerCase();queueExpanded=false;refreshQueue();});
+  segRow(d,queueFilterBtns,new String[]{"Semua","Follow","Like","Pending"},
+   new View.OnClickListener[]{
+   v->{queueFilter=0;paintSeg(queueFilterBtns,0);queueExpanded=false;refreshQueue();},
+   v->{queueFilter=1;paintSeg(queueFilterBtns,1);queueExpanded=false;refreshQueue();},
+   v->{queueFilter=2;paintSeg(queueFilterBtns,2);queueExpanded=false;refreshQueue();},
+   v->{queueFilter=3;paintSeg(queueFilterBtns,3);showPanel(3);
+       toast("Pending review ada di Riwayat");}});
+  paintSeg(queueFilterBtns,0);
+  queueCards=col();d.addView(queueCards);
+  queueExpandBtn=btn("Tampilkan semua",CARD,PURPLE);
+  queueExpandBtn.setVisibility(View.GONE);d.addView(queueExpandBtn);
+  queueExpandBtn.setOnClickListener(v->{queueExpanded=!queueExpanded;
+   renderQueue();});
+  d.addView(tv("Antrean read-only: slot direbut banyak bot, ambil manual "
+   +"rawan hangus. Bot ambil sendiri sesuai mode di atas.",11,MUT,false));
+  updateModeChip();
  }
  TextView budgetCard(LinearLayout r,String label,boolean first){
   LinearLayout c=col();c.setBackground(round(CARD,18,LINE));
@@ -613,8 +634,8 @@ public class MainActivity extends Activity {
    step1Status.setTextColor(o.optBoolean("has_token")?GREEN:AMBER);
    step2Status.setText(o.optBoolean("has_cookie")?" TERSIMPAN ✓":" BELUM DIISI");
    step2Status.setTextColor(o.optBoolean("has_cookie")?GREEN:AMBER);
-   loadingSettings=false;});}catch(Exception ignored){}});}
- void saveSettings(){String[] modes={"mix","follow","like"};
+   loadingSettings=false;updateModeChip();});}catch(Exception ignored){}});}
+ void saveSettings(){updateModeChip();String[] modes={"mix","follow","like"};
   boolean b=swBrutal.isChecked(),t=swTanpaLike.isChecked(),
    m=swManasin.isChecked(),a=swAutoWd.isChecked(),
    pr=swPrOn.isChecked(),ig=swIgOn.isChecked();
@@ -973,6 +994,16 @@ public class MainActivity extends Activity {
    +String.format(Locale.US,"%.4f",t.optDouble("reward")),12,MUT,false));
   r.addView(tx);r.addView(pill(t.optString("status","Tersedia"),GREEN));
   c.addView(r);}
+ void renderQueue(){if(queueCards==null)return;queueCards.removeAllViews();
+  JSONArray a=queueCache;if(a==null||a.length()==0){
+   if(queueExpandBtn!=null)queueExpandBtn.setVisibility(View.GONE);return;}
+  int cap=queueExpanded?a.length():Math.min(10,a.length());
+  try{for(int i=0;i<cap;i++)queueCard(queueCards,a.getJSONObject(i));}
+  catch(Exception ignored){}
+  if(queueExpandBtn!=null){
+   queueExpandBtn.setVisibility(a.length()>10?View.VISIBLE:View.GONE);
+   queueExpandBtn.setText(queueExpanded?"Tampilkan 10 saja"
+    :"Tampilkan semua ("+a.length()+")");}}
  void refreshQueue(){
   String[] filters={"semua","follow","like","pending"};
   String f=filters[queueFilter];String q=queueQuery;
@@ -988,10 +1019,10 @@ public class MainActivity extends Activity {
      queueCards.addView(tv("Tidak ada task di filter ini.",13,MUT,false));
      queuePreview.addView(tv("Antrean kosong / belum bisa diambil.",
       13,MUT,false));return;}
-    try{for(int i=0;i<a.length();i++){
-      queueCard(queueCards,a.getJSONObject(i));
-      if(i<3)queueCard(queuePreview,a.getJSONObject(i));}
-    }catch(Exception ignored){}});
+    queueCache=a;renderQueue();
+    try{for(int i=0;i<Math.min(3,a.length());i++)
+      queueCard(queuePreview,a.getJSONObject(i));}
+    catch(Exception ignored){}});
   }catch(Exception e){h.post(()->queueCount.setText(
    "Antrean gagal: "+e.getMessage()));}});}
  void refreshWorker(){
