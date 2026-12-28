@@ -5437,6 +5437,44 @@ def _set_action_mode(mode: str, st: dict | None = None) -> str:
     return mode
 
 
+def _live_settings(args, lo, hi, mode):
+    """v3.2: setting berlaku LIVE. Loop auto/run-loop yang
+    ditandai live_settings (menu Termux + APK) membaca ulang
+    jeda/mode/brutal/manasin/tanpa-like dari state tiap putaran,
+    jadi ubah chip/toggle saat bot jalan berlaku tugas
+    berikutnya tanpa STOP->START. CLI --jeda eksplisit tidak
+    ditandai, jadi tidak ditimpa state basi.
+    Return (lo, hi, mode, berubah: bool)."""
+    if not getattr(args, "live_settings", False):
+        return lo, hi, mode, False
+    st = load_state()
+    changed = False
+    raw = st.get("auto_jeda")
+    try:
+        nlo, nhi = parse_jeda(f"{int(raw[0])}-{int(raw[1])}")
+        if (nlo, nhi) != (lo, hi):
+            lo, hi, changed = nlo, nhi, True
+    except Exception:
+        pass
+    nmode = action_mode(st)
+    if nmode != mode:
+        mode, changed = nmode, True
+    # flag args awal tidak boleh mengunci toggle live:
+    # brutal/manasin/tanpa-like murni dari state sekarang.
+    for attr, key, default in (
+            ("tanpa_brutal_awet", "brutal_awet", True),
+            ("tanpa_manasin", "manasin", True)):
+        want = not bool(st.get(key, default))
+        if bool(getattr(args, attr, False)) != want:
+            setattr(args, attr, want)
+            changed = True
+    want_tl = bool(st.get("tanpa_like", False))
+    if bool(getattr(args, "tanpa_like", False)) != want_tl:
+        args.tanpa_like = want_tl
+        changed = True
+    return lo, hi, mode, changed
+
+
 def _resolve_action_mode(args=None, st: dict | None = None) -> str | None:
     """Mode efektif: flag CLI --follow-only/--like-only/--mix
     menang; lalu --action follow/like lama; terakhir setting
@@ -5713,6 +5751,42 @@ def _breakdown_text(bd: dict) -> str:
 
 
 _LAST_TASK_META: dict = {}
+_LAST_NO_TASKS_REASON: str = ""
+
+
+def _no_tasks_reason(bd: dict, mode: str, tanpa_like_eff: bool,
+                     follow_capped: bool, like_capped: bool,
+                     like_only: bool) -> str:
+    """v3.2 (gabung v2.9 fetch): vonis kosong wajib beralasan.
+    Kata 'habis' hanya kalau server benar 0 semua kategori."""
+    total = sum(bd.values())
+    meta = _task_meta_text(_LAST_TASK_META)
+    if _LAST_TASK_META.get("jeda_detik"):
+        base = "jeda server IG (batas per jam), bukan tugas habis"
+    elif total == 0:
+        base = "server bilang 0 tugas IG semua kategori (habis beneran)"
+    elif mode in ("follow", "like"):
+        base = (f"mode {_action_mode_label(mode)}: tugas "
+                f"{mode} kosong, kategori lain ada "
+                f"({_breakdown_text(bd)}) tidak diambil mode ini")
+    elif follow_capped and like_capped:
+        base = "budget follow+like jam ini habis (cap lokal)"
+    elif follow_capped:
+        base = "budget follow jam ini habis, like kosong/ke-filter"
+    elif like_capped:
+        base = "budget like jam ini habis, follow kosong/ke-filter"
+    elif like_only:
+        base = "like-only sementara (feedback_required), like kosong"
+    elif tanpa_like_eff and bd.get("like", 0) > 0:
+        base = (f"follow kosong, like ada {bd['like']} tapi "
+                f"di-skip Tanpa like ON")
+    elif bd.get("comment", 0) and not bd.get("follow") \
+            and not bd.get("like"):
+        base = (f"cuma comment {bd['comment']} yang ada, "
+                f"comment selalu di-skip")
+    else:
+        base = f"tugas ada ({_breakdown_text(bd)}) tapi ke-filter mode/budget"
+    return base + (f"; {meta}" if meta else "")
 
 
 def _server_task_meta(data) -> dict:
@@ -6066,16 +6140,17 @@ def _run_one_ig_detail(action_want: str,
                 f"like di menu 10. Setting tidak diubah otomatis.")
         else:
             log("tidak ada tugas IG yang bisa diambil saat ini")
-        # v2.7: jeda server dibaca apa adanya, bukan "habis".
-        _meta_txt = _task_meta_text(_LAST_TASK_META)
-        if _meta_txt:
-            log(_meta_txt)
-        _jeda = float(_LAST_TASK_META.get("jeda_detik") or 0)
-        if _jeda > 0:
-            return 2, "no_tasks", 0.0, min(max(_jeda, 60.0), 3600.0)
-        # Ada tugas kategori lain = pool hidup, cek lagi lebih
-        # cepat; kosong total = tunggu lebih lama.
-        return 2, "no_tasks", 0.0, 180.0 if total > 0 else 600.0
+        # v3.2: alasan kosong eksplisit + cek ulang 60-120 dtk.
+        # Dulu tidur buta 600 dtk / jeda server penuh: tugas baru
+        # atau jeda selesai di tengah tidak ketahuan, log bilang
+        # "habis" padahal web ramai.
+        global _LAST_NO_TASKS_REASON
+        _LAST_NO_TASKS_REASON = _no_tasks_reason(
+            bd, mode, tanpa_like_eff, follow_capped,
+            like_capped, like_only)
+        log(f"kosong beralasan: {_LAST_NO_TASKS_REASON}; "
+            f"cek ulang 60-120 detik")
+        return 2, "no_tasks", 0.0, random.uniform(60.0, 120.0)
     # FOLLOW dulu (terbukti lolos via GraphQL); like hanya kalau
     # follow kosong — endpoint like mati di lapangan, cancel memang
     # terkonfirmasi tapi buang slot+waktu. Di dalam aksi yang sama:
@@ -6491,7 +6566,7 @@ def _sleep_countdown(seconds: float, label: str) -> None:
         left = total
         log(f"{label}: tunggu {int(left)}s "
             f"({int(left) // 60}m{int(left) % 60:02d}d), "
-            f"STOP berhenti")
+            f"Ctrl+C berhenti")
         _last_log = left
         while left > 0:
             _check_stop()
@@ -6639,6 +6714,11 @@ def cmd_run_loop(args) -> int:
     _wd_checkpoint()
     _wd_last_at = 0
     for i in range(max(1, args.max)):
+        lo, hi, mode, _lc = _live_settings(args, lo, hi, mode)
+        if _lc:
+            _JEDA_LO = lo
+            log(f"setting live berlaku: jeda {lo}-{hi}s, mode "
+                f"{_action_mode_label(mode)}")
         log(f"=== run-loop {i + 1}/{args.max} ===")
         rc, outcome, rew, wait = _run_one_web_detail(
             _mode_action_want(mode),
@@ -6660,7 +6740,8 @@ def cmd_run_loop(args) -> int:
             break
         elif outcome == "no_tasks":
             _wd_checkpoint(force=True)
-            log("loop berhenti: tidak ada tugas tersedia")
+            log("loop berhenti: " + (_LAST_NO_TASKS_REASON
+                or "tidak ada tugas tersedia"))
             break
         else:
             failed += 1
@@ -6751,7 +6832,7 @@ def cmd_auto(args) -> int:
            load_state().get("tanpa_like") else ""))
     log(f"jeda antar tugas acak {lo}-{hi}s, "
         f"{'tanpa batas' if not max_n else f'maks {max_n} tugas'}, "
-        f"STOP berhenti bersih. Di Termux pakai termux-wake-lock "
+        f"Ctrl+C berhenti bersih. Di Termux pakai termux-wake-lock "
         f"biar HP tidak tidur.")
     if brutal_awet_enabled(args):
         log("mode Brutal+Awet ON: burst 8-12 tugas + micro-pause "
@@ -6779,6 +6860,19 @@ def cmd_auto(args) -> int:
         while True:
             _check_stop()
             _wait_if_paused()
+            lo, hi, mode, _live_changed = _live_settings(
+                args, lo, hi, mode)
+            if _live_changed:
+                _JEDA_LO = lo
+                action = _mode_action_want(mode)
+                log(f"setting live berlaku tugas ini: jeda "
+                    f"{lo}-{hi}s, mode {_action_mode_label(mode)}, "
+                    f"brutal+awet "
+                    f"{'ON' if brutal_awet_enabled(args) else 'OFF'}, "
+                    f"manasin "
+                    f"{'ON' if manasin_enabled(args) else 'OFF'}, "
+                    f"tanpa-like "
+                    f"{'ON' if getattr(args, 'tanpa_like', False) else 'OFF'}")
             _write_worker_state(sukses, gagal, reward, percobaan,
                                 _session_started_ts)
             if max_n and percobaan >= max_n:
@@ -6902,9 +6996,10 @@ def cmd_auto(args) -> int:
             elif outcome == "no_tasks":
                 percobaan -= 1  # bukan percobaan tugas, jangan hitung
                 _wd_checkpoint()  # v2.7: WD dicek saat tunggu tugas
-                tunggu = wait if wait > 0 else 600.0
-                log(f"tugas yang bisa diambil habis, tunggu "
-                    f"{int(tunggu // 60)} menit lalu cek lagi")
+                tunggu = wait if wait > 0 else 90.0
+                log(f"belum ada tugas yang bisa diambil "
+                    f"({_LAST_NO_TASKS_REASON or 'alasan di log atas'}), "
+                    f"cek lagi {int(tunggu)} detik")
                 _sleep_countdown(tunggu, "tunggu tugas baru")
             elif outcome == "gap":
                 percobaan -= 1
@@ -7242,7 +7337,8 @@ def cmd_menu(args) -> int:
             tanpa_like=bool(load_state().get("tanpa_like")),
             tanpa_brutal_awet=not bool(
                 load_state().get("brutal_awet", True)),
-            tanpa_manasin=not bool(load_state().get("manasin", True)))
+            tanpa_manasin=not bool(load_state().get("manasin", True)),
+            live_settings=True)
         cookies = bool(env("PR_TOKEN") or env("PR_COOKIE")) and \
             not env("PRSOCIAL_API_TOKEN")
         fn = {"cookies-check": cmd_cookies_check,
@@ -7344,7 +7440,7 @@ def main() -> int:
                          "Like only menimpanya)")
     _add_action_mode_args(lp)
     ap = sub.add_parser("auto", help="FULL AUTO loop tanpa batas "
-                        "(STOP berhenti bersih)")
+                        "(Ctrl+C berhenti bersih)")
     ap.add_argument("--max", type=int, default=0,
                     help="batas tugas (default 0 = tanpa batas)")
     ap.add_argument("--jeda", type=parse_jeda, default=(120, 240),
@@ -7383,7 +7479,7 @@ def main() -> int:
                     default="list")
     pf.add_argument("nama", nargs="?", default=None)
     db = sub.add_parser("dashboard", help="dashboard LIVE "
-                        "review/cair/sukses (STOP berhenti)")
+                        "review/cair/sukses (Ctrl+C berhenti)")
     db.add_argument("--once", action="store_true",
                     help="tampil sekali saja, tanpa loop live")
     db.add_argument("--debug", action="store_true",

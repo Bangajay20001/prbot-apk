@@ -27,7 +27,8 @@ public class MainActivity extends Activity {
  Switch swBrutal,swTanpaLike,swManasin,swAutoWd,swPrOn,swIgOn;
  ProgressBar wdBar; Handler h=new Handler(Looper.getMainLooper());
  ScrollView[] panels=new ScrollView[5]; Button[] navBtns=new Button[5];
- Button[] speedBtns=new Button[4],modeBtns=new Button[3],logFilterBtns=new Button[4];
+ Button[] speedBtns=new Button[5],modeBtns=new Button[3],logFilterBtns=new Button[4];
+ int customJedaMin=20,customJedaMax=45,logShownCap=120; long logReadBytes=512000; Button logMoreBtn;
  LinearLayout logCards,profileCards;
  int speedIdx=1,modeIdx=0,curPanel=0,logFilter=0;
  String logQuery=""; List<String[]> logEntries=new ArrayList<>();
@@ -96,7 +97,8 @@ public class MainActivity extends Activity {
   }catch(Exception e){return "Gagal: "+e.getMessage();}}
  void toast(String s){Toast.makeText(this,s,Toast.LENGTH_LONG).show();}
  void bg(Runnable r){new Thread(r).start();}
- void updateModeChip(){String[] sp={"Kilat 5–15s","Brutal 15–30s","Cepat 45–90s","Aman 120–240s"};
+ void updateModeChip(){String[] sp={"Kilat 5–15s","Brutal 15–30s","Cepat 45–90s","Aman 120–240s",
+   "Custom "+customJedaMin+"–"+customJedaMax+"s"};
   String[] md={"Mix","Follow only","Like only"};
   String t="MODE AKTIF: "+sp[speedIdx]+" • "+md[modeIdx]+" • IG saja"
    +(swBrutal!=null&&swBrutal.isChecked()?" • Brutal+Awet":"")
@@ -126,7 +128,7 @@ public class MainActivity extends Activity {
   buildDashboard(bodies[0]);buildMode(bodies[1]);buildWorker(bodies[2]);
   buildAktivitas(bodies[3]);buildAkun(bodies[4]);
   CompoundButton.OnCheckedChangeListener tog=(v,on)->{
-   if(!loadingSettings){saveSettings();toast("Pengaturan tersimpan");}};
+   if(!loadingSettings){saveSettings();toast("Pengaturan tersimpan, berlaku tugas berikutnya");}};
   swBrutal.setOnCheckedChangeListener(tog);
   swTanpaLike.setOnCheckedChangeListener(tog);
   swManasin.setOnCheckedChangeListener(tog);
@@ -138,7 +140,8 @@ public class MainActivity extends Activity {
   swPrOn.setOnCheckedChangeListener(tog2);
   swIgOn.setOnCheckedChangeListener(tog2);
   showPanel(b!=null?b.getInt("panel",0):0);
-  loadDashCache();loadSettings();refreshDash(false);
+  bg(()->py("bot_status",getFilesDir().getAbsolutePath())); // panaskan Python
+  loadDashCache();loadSettings();refreshDash(false);refreshAlerts();
   h.postDelayed(this::refreshProfiles,1200);
   h.postDelayed(this::tick,1000);
  }
@@ -256,18 +259,19 @@ public class MainActivity extends Activity {
   section(d,"Mode & Kecepatan (tersimpan langsung)");
   section(d,"Kecepatan");
   segRow(d,speedBtns,new String[]{"Kilat\n5–15s","Brutal\n15–30s",
-   "Cepat\n45–90s","Aman\n120–240s"},new View.OnClickListener[]{
-   v->{speedIdx=0;paintSeg(speedBtns,0);saveSettings();toast("Kilat 5-15 detik tersimpan");},
-   v->{speedIdx=1;paintSeg(speedBtns,1);saveSettings();toast("Brutal 15-30 detik tersimpan");},
-   v->{speedIdx=2;paintSeg(speedBtns,2);saveSettings();toast("Cepat 45-90 detik tersimpan");},
-   v->{speedIdx=3;paintSeg(speedBtns,3);saveSettings();toast("Aman 120-240 detik tersimpan");}});
+   "Cepat\n45–90s","Aman\n120–240s","Custom"},new View.OnClickListener[]{
+   v->{speedIdx=0;paintSeg(speedBtns,0);saveSettings();toast("Kilat 5-15 detik, berlaku tugas berikutnya");},
+   v->{speedIdx=1;paintSeg(speedBtns,1);saveSettings();toast("Brutal 15-30 detik, berlaku tugas berikutnya");},
+   v->{speedIdx=2;paintSeg(speedBtns,2);saveSettings();toast("Cepat 45-90 detik, berlaku tugas berikutnya");},
+   v->{speedIdx=3;paintSeg(speedBtns,3);saveSettings();toast("Aman 120-240 detik, berlaku tugas berikutnya");},
+   v->customJedaDialog()});
   paintSeg(speedBtns,speedIdx);
   section(d,"Mode aksi");
   segRow(d,modeBtns,new String[]{"Mix","Follow only","Like only"},
    new View.OnClickListener[]{
-   v->{modeIdx=0;paintSeg(modeBtns,0);saveSettings();toast("Mode Mix tersimpan");},
-   v->{modeIdx=1;paintSeg(modeBtns,1);saveSettings();toast("Mode Follow only tersimpan");},
-   v->{modeIdx=2;paintSeg(modeBtns,2);saveSettings();toast("Mode Like only tersimpan");}});
+   v->{modeIdx=0;paintSeg(modeBtns,0);saveSettings();toast("Mode Mix, berlaku tugas berikutnya");},
+   v->{modeIdx=1;paintSeg(modeBtns,1);saveSettings();toast("Mode Follow only, berlaku tugas berikutnya");},
+   v->{modeIdx=2;paintSeg(modeBtns,2);saveSettings();toast("Mode Like only, berlaku tugas berikutnya");}});
   paintSeg(modeBtns,modeIdx);
   section(d,"Pengaturan bot");
   LinearLayout c=card(d);
@@ -288,6 +292,29 @@ public class MainActivity extends Activity {
    "OFF = nonaktif, tidak dihapus",swPrOn);
   swIgOn=sw();toggleRow(c2,"Cookie Instagram",
    "OFF = nonaktif, tidak dihapus",swIgOn);
+  section(d,"Fitur Termux (fungsi core sama)");
+  LinearLayout fr1=row();
+  Button fOne=btn("▶ 1 tugas",CARD,INK);
+  Button fLoop=btn("Loop 5 tugas",CARD,INK);
+  fr1.addView(fOne,new LinearLayout.LayoutParams(0,-2,1));
+  fr1.addView(fLoop,new LinearLayout.LayoutParams(0,-2,1));d.addView(fr1);
+  LinearLayout fr2=row();
+  Button fDry=btn("Dry-run",CARD,INK);
+  Button fInfo=btn("Info akun",CARD,INK);
+  Button fOut=btn("Logout",CARD,RED);
+  fr2.addView(fDry,new LinearLayout.LayoutParams(0,-2,1));
+  fr2.addView(fInfo,new LinearLayout.LayoutParams(0,-2,1));
+  fr2.addView(fOut,new LinearLayout.LayoutParams(0,-2,1));d.addView(fr2);
+  fOne.setOnClickListener(v->termuxFeature("run_one_bridge","Jalankan 1 tugas",true));
+  fLoop.setOnClickListener(v->termuxFeature("run_loop_bridge","Loop 5 tugas",true));
+  fDry.setOnClickListener(v->termuxFeature("dry_run_bridge","Dry-run",false));
+  fInfo.setOnClickListener(v->termuxFeature("info_akun_bridge","Info akun",false));
+  fOut.setOnClickListener(v->new AlertDialog.Builder(this)
+   .setTitle("Logout profil aktif?")
+   .setMessage("Config lokal profil aktif dihapus dari HP (token+cookie). Profil lain aman. Setup ulang buat jalan lagi.")
+   .setPositiveButton("Logout",(dlg,w)->termuxFeature(
+     "logout_bridge","Logout",true))
+   .setNegativeButton("Batal",null).show());
   section(d,"Antrean task IG");
   queueCount=tv("Memuat antrean…",12,MUT,true);d.addView(queueCount);
   LinearLayout qsr=row();
@@ -301,8 +328,7 @@ public class MainActivity extends Activity {
    v->{queueFilter=0;paintSeg(queueFilterBtns,0);queueExpanded=false;refreshQueue();},
    v->{queueFilter=1;paintSeg(queueFilterBtns,1);queueExpanded=false;refreshQueue();},
    v->{queueFilter=2;paintSeg(queueFilterBtns,2);queueExpanded=false;refreshQueue();},
-   v->{queueFilter=3;paintSeg(queueFilterBtns,3);showPanel(3);
-       toast("Pending review ada di Riwayat");}});
+   v->{queueFilter=3;paintSeg(queueFilterBtns,3);queueExpanded=false;refreshQueue();}});
   paintSeg(queueFilterBtns,0);
   queueCards=col();d.addView(queueCards);
   queueExpandBtn=btn("Tampilkan semua",CARD,PURPLE);
@@ -402,6 +428,9 @@ public class MainActivity extends Activity {
   paintSeg(logFilterBtns,0);
   logSummary=tv("Belum ada aktivitas",12,MUT,true);d.addView(logSummary);
   logCards=col();d.addView(logCards);
+  logMoreBtn=btn("Muat log lebih lama",CARD,PURPLE);d.addView(logMoreBtn);
+  logMoreBtn.setOnClickListener(v->{logShownCap+=240;
+   logReadBytes*=4;lastLogLen=-1;refreshLogNow();});
   LinearLayout tools=row();
   Button lc=btn("Salin log",CARD,INK);Button lx=btn("Bersihkan log",CARD,RED);
   tools.addView(lc,new LinearLayout.LayoutParams(0,-2,1));
@@ -417,12 +446,16 @@ public class MainActivity extends Activity {
      toast("Gagal: "+e.getMessage());}})
    .setNegativeButton("Batal",null).show());
  }
- void copyLog(){StringBuilder sb=new StringBuilder();
-  for(String[] e:logEntries)sb.append("[").append(e[0]).append("] ")
-   .append(e[1]).append("\n");
+ void copyLog(){String txt="";
+  try{txt=new String(java.nio.file.Files.readAllBytes(
+   new File(getFilesDir(),"bot.log").toPath()),StandardCharsets.UTF_8);}
+  catch(Exception ignored){}
+  if(txt.isEmpty()){StringBuilder sb=new StringBuilder();
+   for(String[] e:logEntries)sb.append("[").append(e[0]).append("] ")
+    .append(e[1]).append("\n");txt=sb.toString();}
   ClipboardManager cm=(ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
-  cm.setPrimaryClip(ClipData.newPlainText("log prbot",sb.toString()));
-  toast("Log disalin ("+logEntries.size()+" baris)");}
+  cm.setPrimaryClip(ClipData.newPlainText("log prbot",txt));
+  toast("Log utuh disalin ("+txt.length()+" karakter)");}
 
  void buildAkun(LinearLayout d){
   d.addView(tv("CONTROL CENTER  •  Workspace / Saldo & Akun",11,PURPLE,true));
@@ -457,6 +490,7 @@ public class MainActivity extends Activity {
   LinearLayout.LayoutParams wclp=new LinearLayout.LayoutParams(-1,-2);
   wclp.setMargins(0,dp(10),0,dp(2));wsc.addView(wdCheck,wclp);
   wdCheck.setOnClickListener(v->checkWdNow());
+  wsc.addView(tv("Auto-WD belum terbukti live (endpoint submit belum terpetakan). WD manual Wallet jalur pasti.",11,AMBER,false));
   wdStatusView=tv("Status WD terakhir: -",12,MUT,false);d.addView(wdStatusView);
   Button wdCopy=btn("Salin detail WD",CARD,INK);d.addView(wdCopy);
   wdCopy.setOnClickListener(v->{ClipboardManager cm=
@@ -483,7 +517,7 @@ public class MainActivity extends Activity {
      bg(()->{String rr=py("add_profile",getFilesDir().getAbsolutePath(),nm);
       h.post(()->{toast(rr);refreshProfiles();});});})
     .setNegativeButton("Batal",null).show();});
-  section(d,"Setup 3 langkah terpisah");
+  section(d,"Setup 2 langkah terpisah");
   d.addView(tv("Tersimpan privat di HP ini. Kosong = pakai lama.",
    12,MUT,false));
   LinearLayout c1=card(d);
@@ -525,7 +559,7 @@ public class MainActivity extends Activity {
    bg(()->{String cc=py("check_session",getFilesDir().getAbsolutePath());
     h.post(()->{toast(cc);refreshDash(true);refreshProfiles();});});});
   d.addView(tv("Rename / hapus / reset suspend per profil di kartu profil di atas. "
-   +"Versi 3.1: tanda suspend dipisah per domain + verifikasi ulang sebelum STOP (akun pulih tidak ketahan tanda lama), TikTok dihapus total. Update install menimpa, config aman.",
+   +"Versi 3.2: setting berlaku live tugas berikutnya, fitur Termux (1 tugas/loop 5/dry-run/info akun/logout/jeda custom) masuk APK, fetch kosong beralasan cek ulang 60-120 detik, dashboard cache 10 detik, log per halaman. Update install menimpa, config aman.",
    11,MUT,false));
  }
 
@@ -533,8 +567,7 @@ public class MainActivity extends Activity {
   for(int i=0;i<5;i++){panels[i].setVisibility(i==k?View.VISIBLE:View.GONE);
    navBtns[i].setBackground(round(i==k?0xFF1F2937:NAVY,16,0));
    navBtns[i].setTextColor(i==k?Color.WHITE:0xFF94A3B8);}
-  panels[k].post(()->panels[k].scrollTo(0,0));
-  syncRunning();
+  syncRunning();refreshDash(false);refreshAlerts();
   if(k==4)refreshProfiles();
   if(k==0){refreshDash(false);refreshQueue();refreshWorker();
    refreshHistory();refreshAlerts();}
@@ -547,7 +580,7 @@ public class MainActivity extends Activity {
    ?InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
    :InputType.TYPE_TEXT_VARIATION_PASSWORD));
   e.setSelection(e.getText().length());}
- protected void onResume(){super.onResume();syncRunning();}
+ protected void onResume(){super.onResume();syncRunning();refreshDash(false);refreshAlerts();}
  protected void onSaveInstanceState(Bundle out){
   super.onSaveInstanceState(out);out.putInt("panel",curPanel);}
 
@@ -683,7 +716,10 @@ public class MainActivity extends Activity {
    String m=o.optString("mode","mix");
    modeIdx=m.equals("follow")?1:m.equals("like")?2:0;
    paintSeg(modeBtns,modeIdx);
-   speedIdx=Math.max(0,Math.min(3,o.optInt("speed",1)));
+   speedIdx=Math.max(0,Math.min(4,o.optInt("speed",1)));
+   try{JSONArray jd=o.optJSONArray("jeda");
+    if(jd!=null&&jd.length()>=2){customJedaMin=jd.optInt(0,20);
+     customJedaMax=jd.optInt(1,45);}}catch(Exception ignored){}
    paintSeg(speedBtns,speedIdx);
    swPrOn.setChecked(o.optBoolean("pr_enabled",true));
    swIgOn.setChecked(o.optBoolean("ig_enabled",true));
@@ -699,8 +735,11 @@ public class MainActivity extends Activity {
    m=swManasin.isChecked(),a=swAutoWd.isChecked(),
    pr=swPrOn.isChecked(),ig=swIgOn.isChecked();
   String mode=modes[modeIdx];int sp=speedIdx;
+  int[][] presets={{5,15},{15,30},{45,90},{120,240}};
+  int jmin=sp<4?presets[sp][0]:customJedaMin;
+  int jmax=sp<4?presets[sp][1]:customJedaMax;
   bg(()->py("save_settings",getFilesDir().getAbsolutePath(),
-   b,t,m,a,mode,sp,pr,ig));}
+   b,t,m,a,mode,sp,pr,ig,jmin,jmax));}
 
  void startBot(){if(BotService.isRunning()){
    toast("Bot sudah jalan, jangan dobel");return;}
@@ -742,7 +781,8 @@ public class MainActivity extends Activity {
    .setNeutralButton("Tetap START",(d,w)->doStart())
    .setNegativeButton("Batal",null).show();}
  void doStart(){saveSettings();
-  int[][] jeda={{5,15},{15,30},{45,90},{120,240}};
+  int[][] jeda={{5,15},{15,30},{45,90},{120,240},
+   {customJedaMin,customJedaMax}};
   String[] modes={"mix","follow","like"};
   Intent i=new Intent(this,BotService.class);
   i.putExtra("jedaMin",jeda[speedIdx][0]);
@@ -835,7 +875,7 @@ public class MainActivity extends Activity {
   detailView.setText(sp.getString("detail",""));
   wdBar.setProgress(sp.getInt("pct",0));}catch(Exception ignored){}}
  void refreshDash(boolean force){long now=System.currentTimeMillis();
-  if(dashBusy||(!force&&now-lastDash<45000))return;
+  if(dashBusy||(!force&&now-lastDash<10000))return;
   dashBusy=true;lastDash=now;
   bg(()->{try{JSONObject o=new JSONObject(
     py("dashboard_json",getFilesDir().getAbsolutePath(),force));
@@ -891,10 +931,14 @@ public class MainActivity extends Activity {
     walletSubs[3].setText(o.isNull("pct_vs_kemarin")
      ?"ledger lokal":"vs kemarin "+num(o,"pct_vs_kemarin")+"%");
     budgetFollow.setText(str(o,"budget_follow")
-     +"\nreset "+resetTxt(o,"budget_follow_reset"));
+     +"\nreset "+resetTxt(o,"budget_follow_reset")
+     +(o.optInt("budget_follow_cap",65)<65
+       ?"\ncap ramp akun baru":"\ncap penuh"));
     budgetFollow.setTextSize(20);
     budgetLike.setText(str(o,"budget_like")
-     +"\nreset "+resetTxt(o,"budget_like_reset"));
+     +"\nreset "+resetTxt(o,"budget_like_reset")
+     +(o.optInt("budget_like_cap",60)<60
+       ?"\ncap ramp akun baru":"\ncap penuh"));
     budgetLike.setTextSize(20);
     freezeBeku.setText(money(o,"freeze_beku"));
     freezeSiap.setText(money(o,"freeze_siap"));
@@ -969,7 +1013,7 @@ public class MainActivity extends Activity {
   logSummary.setText("log bot di HP ini • ✓ "+ok+" sukses   ✕ "+bad
    +" gagal   • "+info+" info   •   "+logEntries.size()+" baris");
   int shown=0;
-  for(int i=logEntries.size()-1;i>=0&&shown<120;i--){
+  for(int i=logEntries.size()-1;i>=0&&shown<logShownCap;i--){
    String[] e=logEntries.get(i);int k=Integer.parseInt(e[2]);
    if(logFilter==1&&k!=1)continue;
    if(logFilter==2&&k!=2)continue;
@@ -1009,7 +1053,7 @@ public class MainActivity extends Activity {
  void refreshLogNow(){try{File f=new File(getFilesDir(),"bot.log");
    if(f.exists()&&f.length()!=lastLogLen){lastLogLen=f.length();
     RandomAccessFile raf=new RandomAccessFile(f,"r");
-    long from=Math.max(0,raf.length()-64000);raf.seek(from);
+    long from=Math.max(0,raf.length()-logReadBytes);raf.seek(from);
     byte[] buf=new byte[(int)(raf.length()-from)];
     raf.readFully(buf);raf.close();
     String raw=new String(buf,StandardCharsets.UTF_8);
@@ -1222,5 +1266,33 @@ public class MainActivity extends Activity {
   }catch(Exception e){return "gagal simpan file, CSV dibagikan sebagai teks";}}
  void tick(){syncRunning();if(curPanel==3)refreshLogNow();
   if(curPanel==2)refreshWorker();
+  refreshAlerts();
   h.postDelayed(this::tick,3000);}
+ void customJedaDialog(){
+  EditText in=field("MIN-MAX detik, mis. 20-45",false);
+  in.setText(customJedaMin+"-"+customJedaMax);
+  new AlertDialog.Builder(this).setTitle("Jeda Custom")
+   .setMessage("Jeda acak antar tugas (detik), minimum 5. Berlaku tugas berikutnya.")
+   .setView(in)
+   .setPositiveButton("Simpan",(dlg,w)->{
+    try{String[] ab=in.getText().toString().trim().split("-");
+     int lo=Integer.parseInt(ab[0].trim());
+     int hi=ab.length>1?Integer.parseInt(ab[1].trim()):lo;
+     if(lo<5||hi<lo||hi>3600)throw new Exception("range");
+     customJedaMin=lo;customJedaMax=hi;speedIdx=4;
+     paintSeg(speedBtns,4);saveSettings();
+     toast("Custom "+lo+"-"+hi+" detik, berlaku tugas berikutnya");
+    }catch(Exception e){toast("Jeda tidak valid, contoh 20-45");}})
+   .setNegativeButton("Batal",null).show();}
+ void termuxFeature(String fn,String title,boolean blockRunning){
+  if(blockRunning&&BotService.isRunning()){
+   toast("Bot Auto lagi jalan, STOP dulu biar tidak dobel");return;}
+  toast(title+" jalan…");
+  bg(()->{String rr=fn.equals("run_loop_bridge")
+    ?py(fn,getFilesDir().getAbsolutePath(),5)
+    :py(fn,getFilesDir().getAbsolutePath());
+   h.post(()->{new AlertDialog.Builder(this).setTitle(title)
+     .setMessage(rr.length()>3500?rr.substring(rr.length()-3500):rr)
+     .setPositiveButton("Tutup",null).show();
+    refreshDash(true);refreshProfiles();loadSettings();});});}
 }

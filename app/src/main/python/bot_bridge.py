@@ -158,6 +158,8 @@ def dashboard_json(files_dir, force=False):
         bl = bot._action_budget(st, "like")
         out["budget_follow"] = f"{bf['used']}/{bf['cap']}"
         out["budget_like"] = f"{bl['used']}/{bl['cap']}"
+        out["budget_follow_cap"] = bf["cap"]
+        out["budget_like_cap"] = bl["cap"]
         out["budget_follow_reset"] = int(bf.get("reset_in") or 0)
         out["budget_like_reset"] = int(bl.get("reset_in") or 0)
     except Exception:
@@ -246,6 +248,7 @@ def run_bot(files_dir, jeda_min, jeda_max, mode,
         st["brutal_awet"] = bool(brutal)
         st["tanpa_like"] = bool(tanpa_like)
         st["manasin"] = bool(manasin)
+        st["auto_jeda"] = [int(jeda_min), int(jeda_max)]
         bot.save_state(st)
         bot._save_wd_config(WD_ENABLED=bool(auto_wd))
         bot._config_cache = None
@@ -261,6 +264,7 @@ def run_bot(files_dir, jeda_min, jeda_max, mode,
     a.tanpa_brutal_awet = not brutal
     a.tanpa_like = bool(tanpa_like)
     a.action_mode = mode
+    a.live_settings = True  # v3.2 setting live dari state
     a.istirahat_gagal = False
     try:
         rc = bot.cmd_auto(a)
@@ -414,13 +418,17 @@ def settings_json(files_dir):
         "pr_enabled": bool(st.get("pr_enabled", True)),
         "ig_enabled": bool(st.get("ig_enabled", True)),
         "speed": int(st.get("apk_speed", 1)),
+        "jeda": list(st.get("auto_jeda") or [15, 30]),
         "username": bot.load_config().get("IG_USERNAME",""),
         "has_token": bool(bot.load_config().get("PR_TOKEN") or bot.load_config().get("PR_COOKIE")),
         "has_cookie": bool(bot.load_config().get("IG_COOKIE")),
         "profile": bot.active_profile()})
 
+SPEED_PRESETS = [(5, 15), (15, 30), (45, 90), (120, 240)]
+
 def save_settings(files_dir, brutal, tanpa_like, manasin, auto_wd,
-                  mode, speed, pr_enabled=True, ig_enabled=True):
+                  mode, speed, pr_enabled=True, ig_enabled=True,
+                  jeda_min=0, jeda_max=0):
     bot = _bind(files_dir)
     bot._config_cache = None
     st = bot.load_state()
@@ -428,13 +436,19 @@ def save_settings(files_dir, brutal, tanpa_like, manasin, auto_wd,
     st["tanpa_like"] = bool(tanpa_like)
     st["manasin"] = bool(manasin)
     st["apk_speed"] = int(speed)
+    # v3.2: jeda ditulis ke state auto_jeda, dibaca LIVE tiap
+    # putaran loop (berlaku tugas berikutnya, tanpa STOP).
+    if int(jeda_min or 0) >= 5 and int(jeda_max or 0) >= int(jeda_min):
+        st["auto_jeda"] = [int(jeda_min), int(jeda_max)]
+    elif 0 <= int(speed) < len(SPEED_PRESETS):
+        st["auto_jeda"] = list(SPEED_PRESETS[int(speed)])
     st["pr_enabled"] = bool(pr_enabled)
     st["ig_enabled"] = bool(ig_enabled)
     bot.save_state(st)
     bot._set_action_mode(mode, st)
     bot._save_wd_config(WD_ENABLED=bool(auto_wd))
     bot._config_cache = None
-    return "Pengaturan tersimpan"
+    return "Pengaturan tersimpan, berlaku tugas berikutnya"
 
 def withdraw_info(files_dir):
     bot = _bind(files_dir); bot._config_cache = None
@@ -470,7 +484,9 @@ def withdraw_info(files_dir):
     elif bal < thr:
         reason = f"Saldo total ${bal:.4f} di bawah ambang ${thr:.2f} (estimasi beku ${ready['beku'] or 0:.4f} info saja)"
     else:
-        reason = "Siap withdraw (server yang vonis freeze; estimasi beku info saja)"
+        reason = ("Siap withdraw (server yang vonis freeze; "
+                  "estimasi beku info saja). Auto-WD belum "
+                  "terbukti live, WD manual Wallet jalur pasti")
     return json.dumps({"method": cfg["method"], "address": masked,
                        "threshold": thr, "balance": bal,
                        "siap": ready["siap"], "beku": ready["beku"],
@@ -685,6 +701,22 @@ def queue_json(files_dir, action_filter="semua", query=""):
                                     f"{type(e).__name__}"})
     f = str(action_filter or "semua").lower()
     q = str(query or "").lower()
+    if f == "pending":
+        # v3.2: filter Pending beneran (dulu lompat tab Riwayat):
+        # tugas pending review/proses dari riwayat server.
+        sy = _sync(files_dir, force=False)
+        rows = [r for r in (sy.get("rows") or [])
+                if r["status"] in ("Pending review", "Proses")]
+        out = [{"id": r["task_id"], "action": r["jenis"],
+                "username": r["username"], "reward": r["reward"],
+                "url": "", "status": r["status"]}
+               for r in rows
+               if not q or q in (str(r["task_id"]) + " "
+                                 + r["username"]).lower()]
+        return json.dumps({"tasks": out[:100], "counts": counts or {},
+                           "meta": {}, "meta_text": "",
+                           "total": len(out), "http": status,
+                           "error": ""})
     out = []
     for t in tasks:
         act = str(t.get("action") or t.get("type") or "").lower()
@@ -701,8 +733,6 @@ def queue_json(files_dir, action_filter="semua", query=""):
                "status": "Tersedia"}
         if f in ("follow", "like") and row["action"] != f:
             continue
-        if f == "pending":
-            continue  # antrean server = tersedia; pending di Riwayat
         if q and q not in (str(row["id"]) + " " + user + " "
                            + row["action"]).lower():
             continue
@@ -871,7 +901,7 @@ def _server_row(bot,item,ledger_ids):
             "task_id":tid,"username":user,"event":st,"via":via}
 
 def _sync(files_dir,force=False):
-    """Satu fetch server dipakai semua tab. Cache 45dtk/profile,
+    """Satu fetch server dipakai semua tab. Cache 10dtk/profile,
     force bypass. Server gagal -> cache berlabel, lalu ledger."""
     import time as _time
     bot=_bind(files_dir); bot._config_cache=None
@@ -880,7 +910,7 @@ def _sync(files_dir,force=False):
     if not force:
         try:
             c=json.loads(cache_p.read_text())
-            if _time.time()-float(c.get("_ts") or 0)<45: return c
+            if _time.time()-float(c.get("_ts") or 0)<10: return c
         except Exception: pass
     cfg=bot.load_config()
     ledger_ids=set(); ledger_rows=_ledger_rows(bot,limit=5000)
@@ -946,3 +976,92 @@ def _sync(files_dir,force=False):
 def sync_json(files_dir,force=True):
     s=_sync(files_dir,force=bool(force))
     return json.dumps({k:v for k,v in s.items() if k!="rows"})
+
+
+# ---------- v3.2: fitur menu Termux di APK (fungsi core sama) ----------
+def _capture(fn):
+    """Jalankan fungsi core, tangkap print/log buat dialog APK.
+    Log tetap masuk bot.log lewat stdout service."""
+    import contextlib, io
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            rc = fn()
+    except SystemExit as e:
+        rc = 2
+        buf.write(f"\n{e}\n")
+    except Exception as e:
+        rc = 1
+        buf.write(f"\nGagal: {type(e).__name__}: {e}\n")
+    txt = buf.getvalue()
+    txt = re.sub(r"\x1b\[[0-9;]*m", "", txt)
+    lines = [x.rstrip() for x in txt.splitlines() if x.strip()]
+    return rc, "\n".join(lines[-40:]) or "(tidak ada keluaran)"
+
+def _args_for(bot, max_n=0):
+    import types
+    st = bot.load_state()
+    jeda = st.get("auto_jeda") or [15, 30]
+    return types.SimpleNamespace(
+        mode="auto", action=bot._mode_action_want(bot.action_mode()),
+        action_mode=bot.action_mode(), max=max_n,
+        jeda=(int(jeda[0]), int(jeda[1])),
+        tanpa_like=bool(st.get("tanpa_like")),
+        tanpa_brutal_awet=not bool(st.get("brutal_awet", True)),
+        tanpa_manasin=not bool(st.get("manasin", True)),
+        live_settings=True, istirahat_gagal=False)
+
+def run_one_bridge(files_dir):
+    """Menu 3 Termux: jalankan 1 tugas (fungsi core sama)."""
+    bot = _bind(files_dir); bot._config_cache = None
+    bot.STOP_FILE = Path(files_dir) / "stop.flag"
+    bot.PAUSE_FILE = Path(files_dir) / "pause.flag"
+    try:
+        bot.STOP_FILE.unlink()
+    except Exception:
+        pass
+    miss = _missing(bot.load_config())
+    if miss:
+        return "Kurang: " + "; ".join(miss)
+    os.chdir(files_dir)
+    rc, txt = _capture(lambda: bot.cmd_run_one_web(_args_for(bot, 1)))
+    return f"1 tugas selesai (rc={rc})\n{txt}"
+
+def run_loop_bridge(files_dir, max_n=5):
+    """Menu 4 Termux: loop maks 5 tugas."""
+    bot = _bind(files_dir); bot._config_cache = None
+    bot.STOP_FILE = Path(files_dir) / "stop.flag"
+    bot.PAUSE_FILE = Path(files_dir) / "pause.flag"
+    try:
+        bot.STOP_FILE.unlink()
+    except Exception:
+        pass
+    miss = _missing(bot.load_config())
+    if miss:
+        return "Kurang: " + "; ".join(miss)
+    os.chdir(files_dir)
+    n = max(1, min(5, int(max_n or 5)))
+    rc, txt = _capture(lambda: bot.cmd_run_loop(_args_for(bot, n)))
+    return f"Loop {n} tugas selesai (rc={rc})\n{txt}"
+
+def dry_run_bridge(files_dir):
+    """Menu 9 Termux: dry-run, tanpa network aksi."""
+    bot = _bind(files_dir); bot._config_cache = None
+    rc, txt = _capture(lambda: bot.cmd_dry_run(None))
+    return f"Dry-run (rc={rc})\n{txt}"
+
+def logout_bridge(files_dir):
+    """Menu 12 Termux: hapus config lokal profil aktif."""
+    bot = _bind(files_dir); bot._config_cache = None
+    rc, txt = _capture(lambda: bot.cmd_logout())
+    bot._config_cache = None
+    return txt
+
+def info_akun_bridge(files_dir):
+    """Menu 18 Termux: suspend + freeze + budget + tugas max.
+    Tanpa prompt RESET interaktif (reset ada di kartu profil)."""
+    bot = _bind(files_dir); bot._config_cache = None
+    import types
+    rc, txt = _capture(lambda: bot.cmd_info_akun(
+        types.SimpleNamespace(reset_suspend=False)))
+    return txt
