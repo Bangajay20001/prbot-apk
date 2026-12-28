@@ -11,10 +11,10 @@ public class MainActivity extends Activity {
  static final int BG=0xFFF6F7F9, INK=0xFF111827, MUT=0xFF64748B,
   CARD=0xFFFFFFFF, LINE=0xFFE5E7EB, GREEN=0xFF16A34A, RED=0xFFDC2626,
   BLUE=0xFF6558E8, PURPLE=0xFF6558E8, AMBER=0xFFD97706, NAVY=0xFF111827;
- EditText igCookie,prToken,igUser,logSearch,queueSearch,histSearch;
+ EditText igCookie,prToken,igUser,ttCookie,ttUser,logSearch,queueSearch,histSearch;
  TextView headerSub,heroBalance,heroSync,statusPill,heartbeatView,detailView;
  TextView bgNotif,bgBattery,bgService,bgOem,budgetFollow,budgetLike;
- TextView freezeBeku,freezeSiap,freezeNext,logSummary,step1Status,step2Status,wdStatusView,wdServerView;
+ TextView freezeBeku,freezeSiap,freezeNext,logSummary,step1Status,step2Status,step3Status,wdStatusView,wdServerView,ttBudgetView;
  TextView[] statVals=new TextView[4],statSubs=new TextView[4];
  TextView[] walletVals=new TextView[4],walletSubs=new TextView[4];
  TextView[] workerVals=new TextView[4],workerSubs=new TextView[4];
@@ -24,12 +24,12 @@ public class MainActivity extends Activity {
  Button homePauseBtn,workerPauseBtn;
  Button[] queueFilterBtns=new Button[4],histFilterBtns=new Button[4];
  int queueFilter=0,histFilter=0; String queueQuery="",histQuery="";
- Switch swBrutal,swTanpaLike,swManasin,swAutoWd,swPrOn,swIgOn;
+ Switch swBrutal,swTanpaLike,swManasin,swAutoWd,swPrOn,swIgOn,swTtOn;
  ProgressBar wdBar; Handler h=new Handler(Looper.getMainLooper());
  ScrollView[] panels=new ScrollView[5]; Button[] navBtns=new Button[5];
- Button[] speedBtns=new Button[4],modeBtns=new Button[3],logFilterBtns=new Button[4];
+ Button[] speedBtns=new Button[4],modeBtns=new Button[3],platBtns=new Button[3],logFilterBtns=new Button[4];
  LinearLayout logCards,profileCards;
- int speedIdx=1,modeIdx=0,curPanel=0,logFilter=0;
+ int speedIdx=1,modeIdx=0,platIdx=1,curPanel=0,logFilter=0;
  String logQuery=""; List<String[]> logEntries=new ArrayList<>();
  boolean loadingSettings=false,dashBusy=false,pendingStart=false;
  long lastDash=0,lastLogLen=-1;
@@ -98,7 +98,8 @@ public class MainActivity extends Activity {
  void bg(Runnable r){new Thread(r).start();}
  void updateModeChip(){String[] sp={"Kilat 5–15s","Brutal 15–30s","Cepat 45–90s","Aman 120–240s"};
   String[] md={"Mix","Follow only","Like only"};
-  String t="MODE AKTIF: "+sp[speedIdx]+" • "+md[modeIdx]
+  String[] pl={"IG saja","IG+TikTok","TikTok saja"};
+  String t="MODE AKTIF: "+sp[speedIdx]+" • "+md[modeIdx]+" • "+pl[platIdx]
    +(swBrutal!=null&&swBrutal.isChecked()?" • Brutal+Awet":"")
    +"  › ketuk buat ubah";
   if(modeChip!=null)modeChip.setText(t);
@@ -137,6 +138,9 @@ public class MainActivity extends Activity {
     +(on?"DIAKTIFKAN":"DINONAKTIFKAN (tidak dihapus)"));};
   swPrOn.setOnCheckedChangeListener(tog2);
   swIgOn.setOnCheckedChangeListener(tog2);
+  swTtOn.setOnCheckedChangeListener((v,on)->{
+   if(loadingSettings)return;saveSettings();
+   toast("TikTok "+(on?"DIAKTIFKAN":"DINONAKTIFKAN (tidak dihapus)"));});
   showPanel(b!=null?b.getInt("panel",0):0);
   loadDashCache();loadSettings();refreshDash(false);
   h.postDelayed(this::refreshProfiles,1200);
@@ -269,6 +273,14 @@ public class MainActivity extends Activity {
    v->{modeIdx=1;paintSeg(modeBtns,1);saveSettings();toast("Mode Follow only tersimpan");},
    v->{modeIdx=2;paintSeg(modeBtns,2);saveSettings();toast("Mode Like only tersimpan");}});
   paintSeg(modeBtns,modeIdx);
+  section(d,"Platform");
+  segRow(d,platBtns,new String[]{"IG saja","IG+TikTok","TikTok saja"},
+   new View.OnClickListener[]{
+   v->{platIdx=0;paintSeg(platBtns,0);saveSettings();toast("Platform IG saja tersimpan");},
+   v->{platIdx=1;paintSeg(platBtns,1);saveSettings();toast("IG+TikTok: TikTok jalan saat IG jeda/kosong");},
+   v->{platIdx=2;paintSeg(platBtns,2);saveSettings();toast("Platform TikTok saja tersimpan");}});
+  paintSeg(platBtns,platIdx);
+  d.addView(tv("TikTok butuh Setup Langkah 3 (cookie+username tumbal) + akun terhubung di pr.social. Budget follow TikTok maks 10/jam.",11,MUT,false));
   section(d,"Pengaturan bot");
   LinearLayout c=card(d);
   swBrutal=sw();toggleRow(c,"Brutal + Awet",
@@ -282,12 +294,15 @@ public class MainActivity extends Activity {
   LinearLayout r=row();
   budgetFollow=budgetCard(r,"FOLLOW",true);
   budgetLike=budgetCard(r,"LIKE",false);d.addView(r);
+  ttBudgetView=tv("TikTok budget: -",12,MUT,true);d.addView(ttBudgetView);
   section(d,"Space akun");
   LinearLayout c2=card(d);
   swPrOn=sw();toggleRow(c2,"Token pr.social",
    "OFF = nonaktif, tidak dihapus",swPrOn);
   swIgOn=sw();toggleRow(c2,"Cookie Instagram",
    "OFF = nonaktif, tidak dihapus",swIgOn);
+  swTtOn=sw();toggleRow(c2,"SPACE TIKTOK",
+   "OFF = nonaktif, tidak dihapus (cookie tumbal di Setup Langkah 3)",swTtOn);
   section(d,"Antrean task IG");
   queueCount=tv("Memuat antrean…",12,MUT,true);d.addView(queueCount);
   LinearLayout qsr=row();
@@ -483,7 +498,7 @@ public class MainActivity extends Activity {
      bg(()->{String rr=py("add_profile",getFilesDir().getAbsolutePath(),nm);
       h.post(()->{toast(rr);refreshProfiles();});});})
     .setNegativeButton("Batal",null).show();});
-  section(d,"Setup 2 langkah terpisah");
+  section(d,"Setup 3 langkah terpisah");
   d.addView(tv("Tersimpan privat di HP ini. Kosong = pakai lama.",
    12,MUT,false));
   LinearLayout c1=card(d);
@@ -518,14 +533,32 @@ public class MainActivity extends Activity {
    igCookie.setText("");
    bg(()->{String rr=py("setup_ig",getFilesDir().getAbsolutePath(),ck,us);
     h.post(()->{toast(rr);loadSettings();refreshDash(true);});});});
-  Button cek=btn("Cek Sesi Keduanya",BLUE,Color.WHITE);
+  LinearLayout c3=card(d);
+  LinearLayout h3=row();
+  TextView n3=tv("3",13,Color.WHITE,true);n3.setGravity(17);
+  n3.setBackground(round(BLUE,16,0));
+  h3.addView(n3,new LinearLayout.LayoutParams(dp(28),dp(28)));
+  h3.addView(tv("  TikTok tumbal (opsional)",15,INK,true));
+  step3Status=tv("",11,GREEN,true);h3.addView(step3Status);c3.addView(h3);
+  c3.addView(tv("Akun utama DILARANG. Hubungkan akun ini di pr.social dulu.",11,MUT,false));
+  ttUser=field("Username TikTok (tanpa @)",false);c3.addView(ttUser);
+  ttCookie=field("Cookie TikTok (kosong = pakai lama)",true);c3.addView(ttCookie);
+  Button eye3=btn("👁 Intip / sembunyikan cookie TikTok",CARD,INK);c3.addView(eye3);
+  eye3.setOnClickListener(v->toggleEye(ttCookie));
+  Button saveTt=btn("Simpan TikTok",NAVY,Color.WHITE);c3.addView(saveTt);
+  saveTt.setOnClickListener(v->{step3Status.setText(" MENYIMPAN…");
+   String ck=ttCookie.getText().toString(),us=ttUser.getText().toString();
+   ttCookie.setText("");
+   bg(()->{String rr=py("setup_tiktok",getFilesDir().getAbsolutePath(),ck,us);
+    h.post(()->{toast(rr);loadSettings();refreshDash(true);});});});
+  Button cek=btn("Cek Sesi Semuanya",BLUE,Color.WHITE);
   LinearLayout.LayoutParams clp=new LinearLayout.LayoutParams(-1,-2);
   clp.setMargins(0,dp(10),0,dp(6));d.addView(cek,clp);
   cek.setOnClickListener(v->{toast("Cek sesi pr.social + IG…");
    bg(()->{String cc=py("check_session",getFilesDir().getAbsolutePath());
     h.post(()->{toast(cc);refreshDash(true);refreshProfiles();});});});
   d.addView(tv("Rename / hapus / reset suspend per profil di kartu profil di atas. "
-   +"Versi 2.7 sinkron server: jeda/platform dibaca apa adanya, WD dicek saat tunggu tugas. Update install menimpa, config aman.",
+   +"Versi 3.0 TikTok: mode IG/IG+TikTok/TikTok, TikTok jalan saat IG jeda/kosong, budget follow TikTok 10/jam. Jalur cookie belum terbukti live — probe 1 tugas di HP yang vonis. Update install menimpa, config aman.",
    11,MUT,false));
  }
 
@@ -687,6 +720,15 @@ public class MainActivity extends Activity {
    paintSeg(speedBtns,speedIdx);
    swPrOn.setChecked(o.optBoolean("pr_enabled",true));
    swIgOn.setChecked(o.optBoolean("ig_enabled",true));
+   swTtOn.setChecked(o.optBoolean("tiktok_enabled",true));
+   String pm=o.optString("platform_mode","ig_tiktok");
+   platIdx=pm.equals("ig")?0:pm.equals("tiktok")?2:1;
+   paintSeg(platBtns,platIdx);
+   if(ttBudgetView!=null)ttBudgetView.setText("TikTok budget: "+o.optString("tt_budget","-"));
+   if(ttUser!=null&&ttUser.getText().toString().isEmpty())
+    ttUser.setText(o.optString("tt_username",""));
+   if(step3Status!=null){step3Status.setText(o.optBoolean("has_tt_cookie")?" TERSIMPAN ✓":" BELUM DIISI");
+    step3Status.setTextColor(o.optBoolean("has_tt_cookie")?GREEN:AMBER);}
    if(igUser.getText().toString().isEmpty())
     igUser.setText(o.optString("username",""));
    step1Status.setText(o.optBoolean("has_token")?" TERSIMPAN ✓":" BELUM DIISI");
@@ -697,10 +739,12 @@ public class MainActivity extends Activity {
  void saveSettings(){updateModeChip();String[] modes={"mix","follow","like"};
   boolean b=swBrutal.isChecked(),t=swTanpaLike.isChecked(),
    m=swManasin.isChecked(),a=swAutoWd.isChecked(),
-   pr=swPrOn.isChecked(),ig=swIgOn.isChecked();
+   pr=swPrOn.isChecked(),ig=swIgOn.isChecked(),
+   tt=swTtOn==null||swTtOn.isChecked();
   String mode=modes[modeIdx];int sp=speedIdx;
+  String[] plats={"ig","ig_tiktok","tiktok"};String plat=plats[platIdx];
   bg(()->py("save_settings",getFilesDir().getAbsolutePath(),
-   b,t,m,a,mode,sp,pr,ig));}
+   b,t,m,a,mode,sp,pr,ig,plat,tt));}
 
  void startBot(){if(BotService.isRunning()){
    toast("Bot sudah jalan, jangan dobel");return;}

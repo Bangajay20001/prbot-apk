@@ -91,7 +91,7 @@ WEB_BASE = "https://pr.social"
 IG_BASE = "https://www.instagram.com"
 IG_APP_ID = "936619743392459"  # web app id publik instagram.com
 HERE = Path(__file__).resolve().parent
-CONFIG_KEYS = ("PR_TOKEN", "PR_COOKIE", "IG_COOKIE", "IG_USERNAME",
+CONFIG_KEYS = ("PR_TOKEN", "PR_COOKIE", "IG_COOKIE", "IG_USERNAME", "TIKTOK_COOKIE", "TIKTOK_USERNAME",
                "WD_ENABLED", "WD_METHOD", "WD_ADDRESS", "WD_THRESHOLD")
 PROFILES_DIR = HERE / "profiles"
 ACTIVE_PROFILE_FILE = PROFILES_DIR / "active.txt"
@@ -1394,6 +1394,8 @@ def cmd_setup(_args=None) -> int:
     old_token = str(old.get("PR_TOKEN") or old.get("PR_COOKIE") or "").strip()
     old_cookie = str(old.get("IG_COOKIE") or "").strip()
     old_user = str(old.get("IG_USERNAME") or "").strip()
+    old_tt_cookie = str(old.get("TIKTOK_COOKIE") or "").strip()
+    old_tt_user = str(old.get("TIKTOK_USERNAME") or "").strip()
     hint = " [Enter = pakai lama]"
     try:
         pr_token = _prompt_secret(
@@ -1403,6 +1405,15 @@ def cmd_setup(_args=None) -> int:
         ig_username = input(
             "Username IG tumbal (tanpa @)" + (hint if old_user else "")
             + ": ").strip()
+        print("Langkah 3 (opsional): TikTok tumbal buat tugas "
+              "TikTok api-check. Akun utama DILARANG. "
+              "Kosong = lewati/pakai lama.")
+        tt_cookie = _prompt_secret(
+            "Cookie TikTok penuh" + (hint if old_tt_cookie else "")
+            + ": ")
+        tt_username = input(
+            "Username TikTok tumbal (tanpa @)"
+            + (hint if old_tt_user else "") + ": ").strip()
     except (EOFError, KeyboardInterrupt):
         print("\nSetup dibatalkan.")
         return 1
@@ -1410,13 +1421,20 @@ def cmd_setup(_args=None) -> int:
     ig_cookie = ig_cookie or old_cookie
     ig_username = ig_username or old_user
     ig_username = ig_username.lstrip("@").lower()
+    tt_cookie = tt_cookie or old_tt_cookie
+    tt_username = (tt_username or old_tt_user).lstrip("@").lower()
     if not pr_token or not ig_cookie or not ig_username:
         print("ERROR: token, cookie IG, dan username wajib terisi semua.")
         return 1
-    data = {k: v for k, v in old.items() if k.startswith("WD_")}
+    data = {k: v for k, v in old.items()
+            if k.startswith("WD_") or k.startswith("TIKTOK_")}
     data.update({"PR_TOKEN": pr_token, "IG_COOKIE": ig_cookie,
                  "IG_USERNAME": ig_username,
                  "IG_COOKIE_SAVED_AT": time.time()})
+    if tt_cookie:
+        data["TIKTOK_COOKIE"] = tt_cookie
+    if tt_username:
+        data["TIKTOK_USERNAME"] = tt_username
     if ig_cookie == old_cookie and old.get("IG_COOKIE_SAVED_AT"):
         data["IG_COOKIE_SAVED_AT"] = old["IG_COOKIE_SAVED_AT"]
         if old.get("IG_COOKIE_ROTATED_AT"):
@@ -5261,6 +5279,74 @@ def _mode_action_want(mode: str) -> str:
         else _norm_action_mode(mode)
 
 
+PLATFORM_MODES = ("ig", "ig_tiktok", "tiktok")
+TT_FOLLOW_HOURLY_CAP = 10
+TT_LIKE_HOURLY_CAP = 30
+
+
+def _norm_platform_mode(value) -> str:
+    v = str(value or "").strip().lower().replace("-", "_")
+    if v in ("ig", "instagram"):
+        return "ig"
+    if v in ("tiktok", "tt"):
+        return "tiktok"
+    return "ig_tiktok"
+
+
+def platform_mode(st: dict | None = None) -> str:
+    st = load_state() if st is None else st
+    return _norm_platform_mode(st.get("platform_mode"))
+
+
+def _platform_mode_label(mode: str) -> str:
+    return {"ig": "IG saja",
+            "ig_tiktok": "IG + TikTok (TikTok saat IG jeda/kosong)",
+            "tiktok": "TikTok saja"}[_norm_platform_mode(mode)]
+
+
+def _set_platform_mode(mode: str, st: dict | None = None) -> str:
+    mode = _norm_platform_mode(mode)
+    st = load_state() if st is None else st
+    st["platform_mode"] = mode
+    save_state(st)
+    return mode
+
+
+def _tt_budget(st: dict, action: str) -> dict:
+    now = time.time()
+    cap = (TT_FOLLOW_HOURLY_CAP if action == "follow"
+           else TT_LIKE_HOURLY_CAP)
+    log_ts = sorted(float(t) for t in
+                    (st.get(f"tt_{action}_log") or [])
+                    if now - float(t) < 3600)
+    wait = max(60.0, log_ts[0] + 3600 - now) \
+        if len(log_ts) >= cap and log_ts else 0.0
+    return {"used": len(log_ts), "cap": cap, "wait": wait}
+
+
+def _record_tt(st: dict, action: str) -> None:
+    now = time.time()
+    key = f"tt_{action}_log"
+    st[key] = [float(t) for t in (st.get(key) or [])
+               if now - float(t) < 3600] + [now]
+    save_state(st)
+
+
+def _tiktok_configured(st: dict | None = None) -> tuple[bool, str]:
+    st = load_state() if st is None else st
+    if not st.get("tiktok_enabled", True):
+        return False, "toggle TikTok OFF"
+    if not env("TIKTOK_COOKIE"):
+        return False, "cookie TikTok belum diisi (Setup Langkah 3)"
+    if not env("TIKTOK_USERNAME"):
+        return False, "username TikTok belum diisi (Setup Langkah 3)"
+    until = float(st.get("tt_blocked_until") or 0)
+    if until > time.time():
+        return False, (f"TikTok ditahan sampai {_fmt_wib(until)} WIB "
+                       f"({st.get('tt_blocked_reason') or 'captcha/cookie'})")
+    return True, ""
+
+
 def _like_only_active(st: dict) -> bool:
     """Like-only SEMENTARA sesudah feedback_required follow,
     bukan permanen. State lama like_only=True dimigrasi jadi
@@ -5591,7 +5677,8 @@ def _task_meta_text(meta: dict) -> str:
 
 
 def _fetch_available(pr, action: str | None = None,
-                     page: int = 50, max_tasks: int = 200):
+                     page: int = 50, max_tasks: int = 200,
+                     platform: str = "instagram"):
     """Fetch tugas tersedia dengan pagination offset + dedupe id.
     Dulu cuma 50 pertama urut reward: follow bisa ketutup
     like/comment reward besar di halaman pertama, bot vonis
@@ -5601,7 +5688,8 @@ def _fetch_available(pr, action: str | None = None,
     tasks, seen, counts, status = [], set(), {}, 0
     offset = 0
     while len(tasks) < max_tasks:
-        status, data = pr.available(action, limit=page, offset=offset)
+        status, data = pr.available(action, limit=page, offset=offset,
+                                    platform=platform)
         if status == 0 or status >= 500:
             return status, tasks, counts
         if isinstance(data.get("actionCounts"), dict):
@@ -5650,7 +5738,7 @@ def _clear_lookup_429(st: dict) -> None:
         save_state(st)
 
 
-def _run_one_web_detail(action_want: str,
+def _run_one_ig_detail(action_want: str,
                         tanpa_like: bool = False) -> tuple[int, str, float, float]:
     """Satu tugas jalur cookies. Return (rc, outcome, reward, wait_s).
     outcome: success|cookie_dead|suspended|blocked|cooldown|gap|
@@ -6187,11 +6275,421 @@ def _run_one_web_detail(action_want: str,
                       f"api-check unresolved HTTP {status} {code}")
     return 2, "failed", 0.0, 0.0
 
+
+# ---------------------------------------------------------------- TikTok
+# v3.0: tugas TikTok pr.social api-check kayak IG (Ajayy 2026-12-27,
+# tanpa screenshot). Jalur cookie BELUM terbukti live: aksi follow/
+# like via endpoint web TikTok + verifikasi ulang dari halaman;
+# gagal/CAPTCHA = cancel terverifikasi + stop TikTok jujur, IG
+# tetap jalan. Probe 1 tugas di HP yang memvonis bisa/tidak.
+class TikTokSessionDead(Exception):
+    pass
+
+
+class TikTokCaptcha(Exception):
+    pass
+
+
+class TikTokBlocked(Exception):
+    pass
+
+
+def _tt_target_username(url: str) -> str:
+    m = re.search(r"tiktok\.com/@([\w.]+)", url or "")
+    return m.group(1).lower() if m else ""
+
+
+def _tt_video_id(url: str) -> str:
+    m = re.search(r"/video/(\d+)", url or "")
+    return m.group(1) if m else ""
+
+
+class TikTokWeb:
+    BASE = "https://www.tiktok.com"
+
+    def __init__(self, username: str, cookie: str):
+        self.username = username.lstrip("@").lower()
+        self.cookie = cookie
+
+    def _headers(self, referer: str = "") -> dict:
+        return {"Cookie": self.cookie,
+                "Referer": referer or f"{self.BASE}/",
+                "Accept-Language": "en-US,en;q=0.9"}
+
+    def open_page(self, url: str) -> str:
+        status, _ct, final, raw = http_raw(
+            url, headers=self._headers(url), timeout=30)
+        if status == 0:
+            raise RuntimeError(f"TikTok tidak terjangkau: {raw[:120]}")
+        low = raw.lower()
+        if "captcha" in low or "verify to continue" in low or \
+                "verifycenter" in low:
+            raise TikTokCaptcha("TikTok minta CAPTCHA/verifikasi")
+        if "/login" in (final or "") or status in (401, 403) and \
+                "login" in low:
+            raise TikTokSessionDead(
+                f"sesi TikTok mati/login (HTTP {status})")
+        if status >= 400:
+            raise RuntimeError(f"TikTok HTTP {status} buka {url}")
+        return raw
+
+    def session_check(self) -> str:
+        raw = self.open_page(f"{self.BASE}/@{self.username}")
+        if f'"uniqueId":"{self.username}"' in raw or \
+                f'"uniqueId": "{self.username}"' in raw:
+            return self.username
+        # Halaman profil publik bisa kebuka tanpa login; tanpa
+        # penanda sesi jangan klaim sehat — aksi yang memvonis.
+        log("TikTok: halaman profil kebuka, penanda sesi tidak "
+            "terbaca; aksi tugas yang memvonis cookie hidup/mati")
+        return ""
+
+    @staticmethod
+    def _sec_uid(raw: str, username: str) -> str:
+        m = re.search(
+            r'"uniqueId"\s*:\s*"' + re.escape(username) +
+            r'"[^}]{0,600}?"secUid"\s*:\s*"([^"]+)"', raw)
+        if m:
+            return m.group(1)
+        m = re.search(r'"secUid"\s*:\s*"([^"]+)"', raw)
+        return m.group(1) if m else ""
+
+    @staticmethod
+    def _user_id(raw: str, username: str) -> str:
+        m = re.search(
+            r'"id"\s*:\s*"(\d+)"[^}]{0,600}?"uniqueId"\s*:\s*"' +
+            re.escape(username) + r'"', raw)
+        return m.group(1) if m else ""
+
+    @staticmethod
+    def _relation(raw: str):
+        m = re.search(r'"relation"\s*:\s*(\d+)', raw)
+        return int(m.group(1)) if m else None
+
+    def _post(self, path: str, params: dict, referer: str) -> dict:
+        q = {"aid": "1988", "app_language": "en",
+             "app_name": "tiktok_web", "channel": "tiktok_web",
+             "device_platform": "web_pc"}
+        q.update(params)
+        status, res = http_json(
+            "POST", f"{self.BASE}{path}?" +
+            urllib.parse.urlencode(q),
+            headers=self._headers(referer), timeout=30)
+        low = json.dumps(res).lower()
+        if "captcha" in low or "verify" in low and \
+                res.get("status_code") not in (0, None):
+            raise TikTokCaptcha(f"TikTok CAPTCHA/verifikasi: {res}")
+        if status in (401, 403) and "login" in low:
+            raise TikTokSessionDead(f"sesi TikTok mati HTTP {status}")
+        return res
+
+    def follow(self, username: str) -> bool:
+        """Return already. Raise kalau belum terverifikasi."""
+        url = f"{self.BASE}/@{username}"
+        raw = self.open_page(url)
+        if self._relation(raw) in (1, 2):
+            return True
+        sec = self._sec_uid(raw, username)
+        uid = self._user_id(raw, username)
+        if not sec and not uid:
+            raise RuntimeError(
+                f"secUid/user_id @{username} tidak terbaca dari "
+                f"halaman profil")
+        _sleep_countdown(_pre_action_wait(),
+                         f"jeda sebelum follow TikTok @{username}")
+        res = self._post("/api/commit/follow/user/",
+                         {"type": "1", "sec_user_id": sec,
+                          "user_id": uid, "from": "19",
+                          "from_pre": "0"}, url)
+        time.sleep(_post_action_wait())
+        code = res.get("status_code")
+        if code not in (0, None):
+            raise RuntimeError(
+                f"follow TikTok ditolak status_code={code} "
+                f"{str(res.get('status_msg') or '')[:120]}")
+        raw2 = self.open_page(url)
+        if self._relation(raw2) in (1, 2) or \
+                res.get("follow_status") in (1, 2):
+            return False
+        raise RuntimeError("follow TikTok belum terverifikasi "
+                           "sesudah POST")
+
+    def like(self, url: str) -> bool:
+        """Return already. Verifikasi ulang digged (like bisa
+        dibatalkan diam-diam server — pelajaran Freya)."""
+        vid = _tt_video_id(url)
+        if not vid:
+            raise RuntimeError(f"video_id TikTok tidak terbaca: {url}")
+        raw = self.open_page(url)
+        if re.search(r'"digged"\s*:\s*true', raw):
+            return True
+        _sleep_countdown(_pre_action_wait(),
+                         "jeda sebelum like TikTok")
+        res = self._post("/api/commit/item/digg/",
+                         {"item_id": vid, "type": "1"}, url)
+        time.sleep(_post_action_wait())
+        code = res.get("status_code")
+        if code not in (0, None):
+            raise RuntimeError(
+                f"like TikTok ditolak status_code={code} "
+                f"{str(res.get('status_msg') or '')[:120]}")
+        raw2 = self.open_page(url)
+        if re.search(r'"digged"\s*:\s*true', raw2):
+            return False
+        raise RuntimeError("like TikTok belum terverifikasi "
+                           "(digged tidak terbaca sesudah POST)")
+
+
+def _tt_socials_reason(pr) -> str:
+    """'' = boleh jalan. Akun TikTok harus terhubung di pr.social;
+    bentuk respons tidak dikenal = server start yang vonis."""
+    try:
+        status, data = pr.socials()
+    except Exception:
+        return ""
+    if status != 200:
+        return ""
+    entries = []
+    def walk(o, d=0):
+        if d > 4:
+            return
+        if isinstance(o, dict):
+            if o.get("platform"):
+                entries.append(o)
+            for v in o.values():
+                walk(v, d + 1)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v, d + 1)
+    walk(data)
+    if not entries:
+        return ""
+    want = env("TIKTOK_USERNAME").lstrip("@").lower()
+    for e in entries:
+        if str(e.get("platform") or "").lower() == "tiktok" and \
+                str(e.get("username") or "").lstrip("@").lower() == want:
+            return ""
+    return (f"akun TikTok @{want} belum terhubung/approved di "
+            f"pr.social (hubungkan dulu di web)")
+
+
+def _run_one_tiktok_detail(action_want: str,
+                           tanpa_like: bool = False,
+                           prechecked: bool = False):
+    """Satu tugas TikTok. Outcome sama kayak IG + not_configured."""
+    pr = PrWeb()
+    st = load_state()
+    if not prechecked:
+        if not _cleanup_pending(pr, st):
+            return 2, "pending_cancel", 0.0, 300.0
+        left = cooldown_left(st)
+        if left > 0:
+            return 2, "cooldown", 0.0, left
+    ok, reason = _tiktok_configured(st)
+    if not ok:
+        log(f"TikTok dilewati: {reason}")
+        return 2, "not_configured", 0.0, 0.0
+    reason = _tt_socials_reason(pr)
+    if reason:
+        log(f"TikTok dilewati: {reason}")
+        return 2, "not_configured", 0.0, 0.0
+    mode = _norm_action_mode(action_want)
+    tanpa_like_eff = bool(tanpa_like) and mode == "mix"
+    bf, bl = _tt_budget(st, "follow"), _tt_budget(st, "like")
+    log(f"TikTok: mode {_action_mode_label(mode)}, budget follow "
+        f"{bf['used']}/{bf['cap']} like {bl['used']}/{bl['cap']} jam ini")
+    if mode == "follow" and bf["wait"] > 0:
+        return 2, "hourly_limit", 0.0, bf["wait"]
+    if mode == "like" and bl["wait"] > 0:
+        return 2, "hourly_limit", 0.0, bl["wait"]
+    tt = TikTokWeb(env("TIKTOK_USERNAME"), env("TIKTOK_COOKIE"))
+    try:
+        tt.session_check()
+    except TikTokCaptcha as e:
+        st["tt_blocked_until"] = time.time() + 3600
+        st["tt_blocked_reason"] = "CAPTCHA"
+        save_state(st)
+        log(f"TikTok CAPTCHA sebelum start: {e} -> TikTok stop "
+            f"1 jam, slot tidak terbakar")
+        return 3, "blocked", 0.0, 3600.0
+    except TikTokSessionDead as e:
+        st["tt_blocked_until"] = time.time() + 3600
+        st["tt_blocked_reason"] = "cookie mati"
+        save_state(st)
+        log(f"TikTok COOKIE MATI: {e} -> Setup Langkah 3 ulang; "
+            f"slot tidak terbakar")
+        return 1, "cookie_dead", 0.0, 0.0
+    except Exception as e:
+        log(f"TikTok cek sesi gagal ({type(e).__name__}: {e}), "
+            f"tidak ambil slot")
+        return 2, "endpoint", 0.0, 120.0
+    # API abaikan filter action TikTok (catatan Freya): fetch
+    # semua, filter follow/like lokal. Comment selalu skip.
+    status, raw_tasks, counts = _fetch_available(
+        pr, None, platform="tiktok")
+    if status == 0 or status >= 500:
+        log(f"pr.social tidak terjangkau (HTTP {status})")
+        return 2, "network", 0.0, 60.0
+    bd = _task_breakdown(raw_tasks, counts)
+    tasks = [t for t in raw_tasks
+             if _norm_action(t) in ("follow", "like")]
+    if mode in ("follow", "like"):
+        tasks = [t for t in tasks if _norm_action(t) == mode]
+    if tanpa_like_eff:
+        tasks = [t for t in tasks if _norm_action(t) != "like"]
+    if bf["wait"] > 0:
+        tasks = [t for t in tasks if _norm_action(t) != "follow"]
+    if bl["wait"] > 0:
+        tasks = [t for t in tasks if _norm_action(t) != "like"]
+    log(f"TikTok: tugas tersedia {_breakdown_text(bd)}; "
+        f"bisa diambil {len(tasks)}")
+    if not tasks:
+        return 2, "no_tasks", 0.0, 180.0 if sum(bd.values()) else 600.0
+    # Like dulu (probe kecil + cap follow ketat 10/jam), lalu follow.
+    tasks.sort(key=lambda t: (0 if _norm_action(t) == "like" else 1,
+                              -_reward(t)))
+    task = task_id = action = started = None
+    for cand in tasks[:3]:
+        task, task_id, action = cand, cand.get("id"), _norm_action(cand)
+        log(f"TikTok ambil tugas id={task_id} action={action} "
+            f"reward=${_reward(task)}")
+        status, started = pr.start(task_id)
+        if status == 429:
+            mins = started.get("retry_after_min") or 60
+            mins = max(5, min(int(mins), 120))
+            log(f"TikTok HOURLY_LIMIT server, jeda {mins} menit")
+            return 2, "hourly_limit", 0.0, float(mins) * 60
+        if status == 200 and started.get("ok", True):
+            break
+        err = str(started.get("error") or "")
+        ledger({"event": "tt_start_failed", "task_id": task_id,
+                "action": action, "detail": err})
+        slot_gone = status in (400, 404, 409) and any(
+            k in err.lower() for k in
+            ("taken", "slot", "not available", "no longer",
+             "already", "full", "limit reached", "exhausted"))
+        if slot_gone:
+            log(f"TikTok slot {task_id} keduluan orang, coba berikutnya")
+            started = None
+            continue
+        log(f"TikTok start gagal HTTP {status}: {err}")
+        return 2, ("network" if status == 0 or status >= 500
+                   else "failed"), 0.0, 60.0
+    if not started:
+        return 2, "failed", 0.0, 60.0
+    _mark_active(st, task_id)
+    full = started.get("task") or task
+    task_reward = _reward(full) or _reward(task)
+    url = _task_url(full) or _task_url(task)
+    log(f"TikTok tugas dimulai, target={url}")
+    if not url:
+        _cancel_or_record(pr, st, task_id, "target URL TikTok kosong")
+        return 2, "failed", 0.0, 0.0
+    try:
+        if action == "follow":
+            target = _tt_target_username(url)
+            if not target:
+                raise RuntimeError(f"username TikTok tidak terbaca: {url}")
+            already = tt.follow(target)
+            log(f"TikTok follow @{target} terverifikasi"
+                + (" (sudah follow)" if already else ""))
+        else:
+            already = tt.like(url)
+            log("TikTok like terverifikasi"
+                + (" (sudah like)" if already else ""))
+        _record_tt(st, action)
+    except TikTokCaptcha as e:
+        _cancel_or_record(pr, st, task_id, f"TikTok CAPTCHA: {e}")
+        st["tt_blocked_until"] = time.time() + 3600
+        st["tt_blocked_reason"] = "CAPTCHA"
+        save_state(st)
+        log(f"TikTok CAPTCHA di tengah aksi: {e} -> cancel "
+            f"terverifikasi, TikTok stop 1 jam")
+        return 3, "blocked", 0.0, 3600.0
+    except TikTokSessionDead as e:
+        _cancel_or_record(pr, st, task_id, f"TikTok cookie mati: {e}")
+        st["tt_blocked_until"] = time.time() + 3600
+        st["tt_blocked_reason"] = "cookie mati"
+        save_state(st)
+        log(f"TikTok COOKIE MATI di tengah aksi: {e} -> cancel")
+        return 1, "cookie_dead", 0.0, 0.0
+    except BaseException as e:
+        log(f"TikTok aksi gagal ({type(e).__name__}: {e}) -> cancel")
+        _cancel_or_record(pr, st, task_id,
+                          f"TikTok {type(e).__name__}: {e}")
+        ledger({"event": "tt_action_failed", "task_id": task_id,
+                "action": action, "detail": str(e)})
+        if isinstance(e, KeyboardInterrupt):
+            raise
+        return 2, "failed", 0.0, 0.0
+    st["last_action_at"] = time.time()
+    save_state(st)
+    try:
+        _sleep_countdown(_api_check_wait(),
+                         "jeda sebelum api-check TikTok")
+        status, res = pr.api_check(task_id)
+    except BaseException as e:
+        _cancel_or_record(pr, st, task_id, f"api-check TikTok {e}")
+        if isinstance(e, KeyboardInterrupt):
+            raise
+        return 2, "network", 0.0, 60.0
+    log(f"TikTok api-check: HTTP {status}, {result_text(res)}")
+    code = str(res.get("code") or res.get("status") or "")
+    if status == 200 and code not in ("rejected", "failed",
+                                      "cancelled", "canceled") and \
+            (res.get("ok") or code in
+             ("queued", "on_check", "approved", "success")):
+        _clear_active(st, task_id)
+        ledger({"event": "tt_checked", "task_id": task_id,
+                "action": action, "reward": task_reward,
+                "already": already, "result": res})
+        log("TikTok tugas terkirim verifikasi (review/queued). "
+            "Jangan unfollow/unlike.")
+        return 0, "success", task_reward, 0.0
+    ledger({"event": "tt_check_unresolved", "task_id": task_id,
+            "action": action, "reward": task_reward, "result": res})
+    log("TikTok api-check belum tuntas -> cancel terverifikasi")
+    _cancel_or_record(pr, st, task_id,
+                      f"api-check TikTok unresolved HTTP {status} {code}")
+    return 2, "failed", 0.0, 0.0
+
+
+def _run_one_web_detail(action_want: str,
+                        tanpa_like: bool = False):
+    """Dispatcher platform v3.0. IG+TikTok: TikTok jalan saat IG
+    jeda server/kosong/budget habis — bukan tidur vonis habis.
+    TikTok gagal/captcha/cookie mati tidak membunuh loop IG."""
+    pm = platform_mode()
+    if pm == "tiktok":
+        return _run_one_tiktok_detail(action_want, tanpa_like)
+    rc, outcome, rew, wait = _run_one_ig_detail(action_want, tanpa_like)
+    if pm == "ig_tiktok" and outcome in ("no_tasks", "hourly_limit"):
+        log(f"IG {outcome} -> coba TikTok (pemicu v3.0)")
+        trc, tout, trew, twait = _run_one_tiktok_detail(
+            action_want, tanpa_like, prechecked=True)
+        if tout == "success":
+            return trc, tout, trew, twait
+        if tout == "no_tasks":
+            return rc, outcome, rew, min(wait or 600.0, 180.0)
+        # not_configured/blocked/cookie_dead/failed: IG tetap
+        # vonis utama, tunggu IG apa adanya.
+        log(f"TikTok {tout}, balik vonis IG {outcome}")
+    return rc, outcome, rew, wait
+
+
 def run_one_web(action_want: str, tanpa_like: bool = False) -> int:
     return _run_one_web_detail(action_want, tanpa_like)[0]
 
 
+def _apply_platform_arg(args) -> None:
+    pm = getattr(args, "platform", None)
+    if pm:
+        _set_platform_mode(pm)
+        log(f"platform: {_platform_mode_label(platform_mode())}")
+
+
 def cmd_run_one_web(args) -> int:
+    _apply_platform_arg(args)
     tanpa_like = bool(getattr(args, "tanpa_like", False)) or \
         bool(load_state().get("tanpa_like"))
     mode = _resolve_action_mode(args)
@@ -6417,6 +6915,7 @@ def cmd_run_loop(args) -> int:
     global _JEDA_LO
     _JEDA_LO = lo
     _warn_jeda_cepat(lo)
+    _apply_platform_arg(args)
     mode = _resolve_action_mode(args)
     if mode is None:
         return 2
@@ -6501,6 +7000,7 @@ def cmd_auto(args) -> int:
     _run_one_web_detail; Ctrl+C di tengah tugas pun cancel dulu
     sebelum keluar, dan di sini dibersihkan sekali lagi."""
     lo, hi = getattr(args, "jeda", (120, 240)) or (120, 240)
+    _apply_platform_arg(args)
     global _JEDA_LO
     _JEDA_LO = lo
     _warn_jeda_cepat(lo)
@@ -6888,6 +7388,8 @@ def cmd_menu(args) -> int:
              f"{'Mix' if action_mode() == 'mix' else _action_mode_label(action_mode())}",
              "action-mode"),
             ("Info akun: suspend + freeze + tugas max", "info-akun"),
+            (f"Platform: {_platform_mode_label(platform_mode())}",
+             "platform-mode"),
         ]
     items = _items()
     # Masuk menu utama: refresh saldo + cek auto-WD SEKALI.
@@ -6898,7 +7400,7 @@ def cmd_menu(args) -> int:
     icons = ["[cek]", "[list]", "[1x ]", "[loop]", "[AUTO]",
              "[$  ]", "[wd ]", "[awd]", "[dry]", "[nol]", "[set]",
              "[out]", "[prf]", "[pns]", "[dsh]", "[b+a]",
-             "[act]", "[max]"]
+             "[act]", "[max]", "[plt]"]
     while True:
         items = _items()
         print()
@@ -6932,6 +7434,11 @@ def cmd_menu(args) -> int:
                      ("cyan", "bold")))
         head.append((f"{'Budget jam ini':<16}: "
                      f"{_budget_line(load_state())}", ("cyan",)))
+        _tt_ok, _tt_reason = _tiktok_configured()
+        head.append((f"{'Platform':<16}: "
+                     f"{_platform_mode_label(platform_mode())}"
+                     + ("" if _tt_ok else f" (TikTok: {_tt_reason})"),
+                     ("cyan", "bold")))
         _susp = _suspended_info()
         head.append((f"{'Akun IG':<16}: "
                      + (f"SUSPEND sejak "
@@ -6963,6 +7470,16 @@ def cmd_menu(args) -> int:
             print(paint("Pilihan tidak dikenal.", "red"))
             continue
         mode = items[int(choice) - 1][1]
+        if mode == "platform-mode":
+            cur = platform_mode()
+            nxt = {"ig_tiktok": "tiktok", "tiktok": "ig",
+                   "ig": "ig_tiktok"}[cur]
+            _set_platform_mode(nxt)
+            print(paint("Platform: " + _platform_mode_label(nxt)
+                        + " — TikTok butuh Setup Langkah 3 "
+                          "(cookie+username tumbal) + akun "
+                          "terhubung di pr.social", "green"))
+            continue
         if mode == "action-mode":
             cur = action_mode()
             nxt = {"mix": "follow", "follow": "like",
@@ -7080,6 +7597,11 @@ def _add_action_mode_args(parser) -> None:
                    action="store_const", const="mix",
                    help="Mix: follow dulu, like kalau follow kosong")
     parser.set_defaults(action_mode=None)
+    parser.add_argument("--platform", choices=("ig", "ig-tiktok",
+                        "tiktok"), default=None,
+                        help="platform tugas run ini: ig / "
+                             "ig-tiktok (TikTok saat IG jeda/"
+                             "kosong) / tiktok saja")
 
 
 def main() -> int:

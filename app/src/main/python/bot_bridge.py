@@ -96,15 +96,59 @@ def setup_ig(files_dir, ig_cookie, ig_username):
     what = "Cookie IG tersimpan. " if cookie else "Username IG tersimpan (cookie lama tetap). "
     return what + ("Masih kurang: " + r.split("kurang:")[-1].strip() if "kurang" in r else "Setup lengkap, tinggal CEK SESI / START")
 
+def setup_tiktok(files_dir, tt_cookie, tt_username):
+    """Langkah 3 (opsional): cookie + username TikTok tumbal."""
+    bot = _bind(files_dir); bot._config_cache = None
+    cookie = _clean(tt_cookie); user = _clean(tt_username).lstrip("@")
+    if cookie and not any(k in cookie for k in
+                          ("sessionid=", "sessionid_ss=", "sid_tt=",
+                           "uid_tt=")):
+        return "Format cookie TikTok tidak valid (sessionid=/sid_tt= tidak ada), tidak disimpan"
+    if not cookie and not user:
+        if bot.load_config().get("TIKTOK_COOKIE"):
+            return "Cookie TikTok lama tetap dipakai (kolom kosong)"
+        return "Cookie TikTok kosong, tempel cookie tumbal dulu (akun utama dilarang)"
+    p = bot.config_file(); p.parent.mkdir(parents=True, exist_ok=True)
+    cfg = {}
+    if p.exists():
+        try: cfg = json.loads(p.read_text())
+        except Exception: cfg = {}
+    if cookie: cfg["TIKTOK_COOKIE"] = cookie
+    if user: cfg["TIKTOK_USERNAME"] = user.lower()
+    p.write_text(json.dumps(cfg)); os.chmod(p, 0o600)
+    bot._config_cache = None
+    # cookie baru = lepas tahan captcha/cookie-mati lama
+    try:
+        st = bot.load_state()
+        st.pop("tt_blocked_until", None); st.pop("tt_blocked_reason", None)
+        bot.save_state(st)
+    except Exception: pass
+    return "TikTok tumbal tersimpan. Hubungkan akunnya di pr.social, lalu START (probe 1 tugas yang vonis)"
+
+def _missing_for_platform(bot):
+    cfg = bot.load_config(); pm = bot.platform_mode()
+    miss = []
+    if not (cfg.get("PR_TOKEN") or cfg.get("PR_COOKIE")):
+        miss.append("Token pr.social belum diisi")
+    if pm in ("ig", "ig_tiktok"):
+        if not cfg.get("IG_COOKIE"): miss.append("Cookie IG belum diisi")
+        if not cfg.get("IG_USERNAME"): miss.append("Username IG belum diisi")
+    if pm == "tiktok":
+        if not cfg.get("TIKTOK_COOKIE"): miss.append("Cookie TikTok belum diisi (Setup Langkah 3)")
+        if not cfg.get("TIKTOK_USERNAME"): miss.append("Username TikTok belum diisi (Setup Langkah 3)")
+    return miss
+
 def validate_config(files_dir):
     bot = _bind(files_dir)
     bot._config_cache = None
-    miss = _missing(bot.load_config())
+    miss = _missing_for_platform(bot)
     st = bot.load_state()
     if not st.get("pr_enabled", True):
         miss.append("Token pr.social NONAKTIF (nyalakan toggle di Dashboard)")
-    if not st.get("ig_enabled", True):
+    if bot.platform_mode() in ("ig", "ig_tiktok") and not st.get("ig_enabled", True):
         miss.append("Cookie IG NONAKTIF (nyalakan toggle di Dashboard)")
+    if bot.platform_mode() == "tiktok" and not st.get("tiktok_enabled", True):
+        miss.append("TikTok NONAKTIF (nyalakan toggle di Mode)")
     if bot._suspended_info():
         miss.append("Akun IG profil ini SUSPEND (pindah profil sehat)")
     return json.dumps({"missing": miss})
@@ -212,11 +256,11 @@ def run_bot(files_dir, jeda_min, jeda_max, mode,
     except Exception:
         pass
     bot._config_cache = None  # FIX v1.2: baca config fresh tiap START
-    miss = _missing(bot.load_config())
+    miss = _missing_for_platform(bot)
     _st = bot.load_state()
     if not _st.get("pr_enabled", True):
         miss.append("Token pr.social NONAKTIF (nyalakan di dashboard)")
-    if not _st.get("ig_enabled", True):
+    if bot.platform_mode() in ("ig", "ig_tiktok") and not _st.get("ig_enabled", True):
         miss.append("Cookie IG NONAKTIF (nyalakan di dashboard)")
     if miss:
         print("ERROR setup belum lengkap: " + "; ".join(miss), flush=True)
@@ -377,7 +421,9 @@ def check_session(files_dir):
         return "Kurang: " + "; ".join(miss)
     try:
         status, msg = bot.cookie_health_check()
-        return f"[{status}] {msg}"
+        tt_ok, tt_reason = bot._tiktok_configured()
+        tt_txt = "TikTok: siap probe" if tt_ok else f"TikTok: {tt_reason}"
+        return f"[{status}] {msg} | {tt_txt}"
     except Exception as e:
         return f"Cek sesi gagal: {type(e).__name__}: {e}"
 
@@ -393,6 +439,12 @@ def settings_json(files_dir):
         "mode": bot.action_mode(st),
         "pr_enabled": bool(st.get("pr_enabled", True)),
         "ig_enabled": bool(st.get("ig_enabled", True)),
+        "platform_mode": bot.platform_mode(st),
+        "tiktok_enabled": bool(st.get("tiktok_enabled", True)),
+        "has_tt_cookie": bool(bot.load_config().get("TIKTOK_COOKIE")),
+        "tt_username": bot.load_config().get("TIKTOK_USERNAME",""),
+        "tt_budget": (f"follow {bot._tt_budget(st,'follow')['used']}/{bot._tt_budget(st,'follow')['cap']} • "
+                      f"like {bot._tt_budget(st,'like')['used']}/{bot._tt_budget(st,'like')['cap']} jam ini"),
         "speed": int(st.get("apk_speed", 1)),
         "username": bot.load_config().get("IG_USERNAME",""),
         "has_token": bool(bot.load_config().get("PR_TOKEN") or bot.load_config().get("PR_COOKIE")),
@@ -400,7 +452,8 @@ def settings_json(files_dir):
         "profile": bot.active_profile()})
 
 def save_settings(files_dir, brutal, tanpa_like, manasin, auto_wd,
-                  mode, speed, pr_enabled=True, ig_enabled=True):
+                  mode, speed, pr_enabled=True, ig_enabled=True,
+                  platform_mode="ig_tiktok", tiktok_enabled=True):
     bot = _bind(files_dir)
     bot._config_cache = None
     st = bot.load_state()
@@ -410,7 +463,9 @@ def save_settings(files_dir, brutal, tanpa_like, manasin, auto_wd,
     st["apk_speed"] = int(speed)
     st["pr_enabled"] = bool(pr_enabled)
     st["ig_enabled"] = bool(ig_enabled)
+    st["tiktok_enabled"] = bool(tiktok_enabled)
     bot.save_state(st)
+    bot._set_platform_mode(platform_mode, st)
     bot._set_action_mode(mode, st)
     bot._save_wd_config(WD_ENABLED=bool(auto_wd))
     bot._config_cache = None
