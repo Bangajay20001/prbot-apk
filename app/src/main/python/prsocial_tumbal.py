@@ -1786,18 +1786,19 @@ def _tugas_max_lines(st: dict | None = None) -> list:
     Dipakai menu 18 + info withdraw biar tidak nebak-nebak."""
     st = load_state() if st is None else st
     bf = _action_budget(st, "follow") if "_action_budget" in globals() \
-        else {"used": 0, "cap": 48, "reset_in": 0}
+        else {"used": 0, "cap": 65, "reset_in": 0}
     bl = _action_budget(st, "like") if "_action_budget" in globals() \
         else {"used": 0, "cap": 60, "reset_in": 0}
     return [
         "TUGAS MAX cara kerjanya 3 lapis:",
-        "1. pr.social (server): follow maks 50/jam per akun IG "
-        "(terverifikasi screenshot limit 2026-12-26, jeda 12 mnt; "
-        "X 50, MAX 47, TikTok 10 di layar yang sama). Lewat = "
-        "start ditolak hourly limit + retry_after, bot cooldown "
-        "sesuai itu, bukan dihajar terus.",
+        "1. pr.social (server): pace per jam per akun IG ada "
+        "(docs API: jeda antar aksi + angka per jam + cap harian, "
+        "setengahnya minggu pertama), tapi angka persisnya belum "
+        "terverifikasi. Kalau server nolak hourly limit + "
+        "retry_after, bot cooldown sesuai itu, bukan dihajar terus.",
         f"2. Bot Brutal+Awet: budget follow {bf['cap']}/jam "
-        f"(buffer di bawah 50 server), like {bl['cap']}/jam "
+        f"(budget bot sendiri, keputusan Ajayy 2026-12-28), "
+        f"like {bl['cap']}/jam "
         f"(budget bot sendiri; cap like server belum "
         f"terverifikasi). Jendela bergeser 1 jam: reset bukan "
         f"di jam bulat, tapi 1 jam sesudah aksi terlama keluar "
@@ -1810,8 +1811,8 @@ def _tugas_max_lines(st: dict | None = None) -> list:
         "jam/hari yang dipublikasikan (cuma total following "
         "7.500). Jadi di bawah cap pr.social pun IG bisa "
         "feedback_required/suspend kalau pola terbaca spam; "
-        "itu sebabnya budget + burst manusiawi, bukan gas "
-        "50/jam rata robot.",
+        "itu sebabnya budget + burst manusiawi, bukan gas rata "
+        "robot tanpa jeda.",
         "Cap harian pr.social jalur cookies: belum "
         "terverifikasi angkanya. Jalur API resmi ada cap per "
         "jam/hari per akun (separuh minggu pertama, dari docs "
@@ -3564,10 +3565,10 @@ def cmd_withdraw_check(_args) -> int:
         "terbanned sebelum payout membuat earnings sejak payout terakhir "
         "harus dikembalikan (return) sebelum withdraw bisa jalan.")
     log(f"Freeze tracker profil {active_profile()}: {_freeze_line()}")
-    log("Tugas max: pr.social follow 50/jam, budget bot 48/jam, "
-        "like budget bot 60/jam (cap like server belum "
-        "terverifikasi), reset jendela bergeser 1 jam. Detail "
-        "menu 18.")
+    log("Tugas max: budget bot follow 65/jam, like 60/jam "
+        "(keputusan Ajayy 2026-12-28; pace server pr.social ada "
+        "tapi angka persisnya belum terverifikasi), reset jendela "
+        "bergeser 1 jam. Detail menu 18.")
     log("Cek saldo + ajukan withdraw manual di dashboard akun tumbal "
         "setelah Ajayy bilang gas.")
     return 0
@@ -4726,7 +4727,7 @@ def _experience_total(st: dict) -> int:
     return max(vals)
 
 
-FOLLOW_HOURLY_CAP = 48  # buffer di bawah limit pr.social 50/jam
+FOLLOW_HOURLY_CAP = 65  # budget bot sendiri, keputusan Ajayy 2026-12-28
 LIKE_HOURLY_CAP = 60    # budget like terpisah, konservatif
 
 
@@ -4735,9 +4736,9 @@ def _ramp_caps(st: dict) -> tuple:
 
     Cap = tier tertinggi dari umur sesi DAN pengalaman akun.
     Pengalaman dari server/ledger: >=150 tugas = berpengalaman
-    full 48/60 walau cookie baru (kasus nyata: 171 tugas server
-    tapi sesi 0,2j dulu kena cap 24), >=100 lantai 44/55,
-    >=50 lantai 36/45. Sesi baru di akun baru tetap diramp.
+    full 65/60 walau cookie baru (kasus nyata: 171 tugas server
+    tapi sesi 0,2j dulu kena cap 24), >=100 lantai 60/55,
+    >=50 lantai 49/45. Sesi baru di akun baru tetap diramp.
     Brutal+Awet OFF = override manual, selalu full."""
     if not brutal_awet_enabled():
         return FOLLOW_HOURLY_CAP, LIKE_HOURLY_CAP, "override manual"
@@ -4747,21 +4748,21 @@ def _ramp_caps(st: dict) -> tuple:
                 f"akun berpengalaman {total} tugas")
     age = _session_age_hours()
     if age is None:
-        caps, label = (36, 45), "umur sesi tidak diketahui"
+        caps, label = (49, 45), "umur sesi tidak diketahui"
     elif age < 6:
-        caps, label = (24, 30), f"sesi baru {age:.1f}j"
+        caps, label = (32, 30), f"sesi baru {age:.1f}j"
     elif age < 24:
-        caps, label = (36, 45), f"sesi {age:.1f}j"
+        caps, label = (49, 45), f"sesi {age:.1f}j"
     elif age < 72:
-        caps, label = (44, 55), f"sesi {age:.1f}j"
+        caps, label = (60, 55), f"sesi {age:.1f}j"
     else:
         caps, label = (FOLLOW_HOURLY_CAP, LIKE_HOURLY_CAP), \
             f"sesi {age:.1f}j"
     if total >= 100:
-        caps = (max(caps[0], 44), max(caps[1], 55))
+        caps = (max(caps[0], 60), max(caps[1], 55))
         label += f", {total} tugas"
     elif total >= 50:
-        caps = (max(caps[0], 36), max(caps[1], 45))
+        caps = (max(caps[0], 49), max(caps[1], 45))
         label += f", {total} tugas"
     return caps[0], caps[1], label
 
