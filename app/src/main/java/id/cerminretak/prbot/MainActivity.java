@@ -14,7 +14,7 @@ public class MainActivity extends Activity {
  EditText igCookie,prToken,igUser,logSearch,queueSearch,histSearch;
  TextView headerSub,heroBalance,heroSync,statusPill,heartbeatView,detailView;
  TextView bgNotif,bgBattery,bgService,bgOem,budgetFollow,budgetLike;
- TextView freezeBeku,freezeSiap,freezeNext,logSummary,step1Status,step2Status;
+ TextView freezeBeku,freezeSiap,freezeNext,logSummary,step1Status,step2Status,wdStatusView;
  TextView[] statVals=new TextView[4],statSubs=new TextView[4];
  TextView[] walletVals=new TextView[4],walletSubs=new TextView[4];
  TextView[] workerVals=new TextView[4],workerSubs=new TextView[4];
@@ -447,6 +447,20 @@ public class MainActivity extends Activity {
   LinearLayout.LayoutParams wlp=new LinearLayout.LayoutParams(-1,-2);
   wlp.setMargins(0,dp(10),0,dp(10));d.addView(wd,wlp);
   wd.setOnClickListener(v->confirmWithdraw());
+  wdStatusView=tv("Status WD terakhir: -",12,MUT,false);d.addView(wdStatusView);
+  Button wdCopy=btn("Salin detail WD",CARD,INK);d.addView(wdCopy);
+  wdCopy.setOnClickListener(v->{ClipboardManager cm=
+   (ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+   cm.setPrimaryClip(ClipData.newPlainText("wd prbot",
+    wdStatusView.getText().toString()));toast("Detail WD disalin");});
+  Button wdReset=btn("Reset blokir/cooldown WD",CARD,INK);d.addView(wdReset);
+  wdReset.setOnClickListener(v->new AlertDialog.Builder(this)
+   .setTitle("Reset blokir/cooldown WD?")
+   .setMessage("Pakai sesudah masalah (2FA/email/alamat) beres manual di web pr.social. WD pending tetap ditahan anti dobel.")
+   .setPositiveButton("Reset",(dlg,w)->bg(()->{
+    String rr=py("reset_wd",getFilesDir().getAbsolutePath());
+    h.post(()->{toast(rr);refreshDash(true);});}))
+   .setNegativeButton("Batal",null).show());
   section(d,"Profil tumbal");
   d.addView(tv("Jalan bergantian, jangan barengan (cookie sama = sesi mati).",
    12,MUT,false));
@@ -603,9 +617,15 @@ public class MainActivity extends Activity {
     py("withdraw_info",getFilesDir().getAbsolutePath()));
    String msg="Metode: "+o.optString("method")+"\nAlamat: "
     +o.optString("address")+"\nAmbang: $"+o.optDouble("threshold")
+    +"\nSaldo total: $"+o.optDouble("balance")
+    +"\nSiap WD: $"+o.optDouble("siap")+" • Beku: $"+o.optDouble("beku")
+    +(o.optString("next_ready","").isEmpty()?""
+      :"\nBerikutnya cair: "+o.optString("next_ready")+" WIB")
+    +"\nStatus: "+o.optString("reason")
     +"\nAuto-WD: "+(o.optBoolean("auto_wd")?"ON"
       :"OFF (manual ini tidak menyalakannya permanen)")
-    +"\n\nKirim withdraw sekarang kalau saldo cukup?";
+    +(o.optBoolean("can_withdraw")
+      ?"\n\nKirim withdraw sekarang?":"\n\nBelum bisa kirim sekarang.");
    h.post(()->new AlertDialog.Builder(this).setTitle("Konfirmasi Withdraw")
     .setMessage(msg)
     .setPositiveButton("Kirim",(dlg,w)->bg(()->{
@@ -841,6 +861,24 @@ public class MainActivity extends Activity {
     freezeSiap.setText(money(o,"freeze_siap"));
     freezeNext.setText("estimasi ledger • berikutnya cair: "
      +o.optString("freeze_next","-"));
+    try{JSONObject wd=o.optJSONObject("wd_detail");
+     if(wd!=null&&wdStatusView!=null){
+      String ws="Status WD terakhir: "
+       +(wd.optString("last_result","").isEmpty()?"belum ada percobaan"
+         :wd.optString("last_result"))
+       +(wd.optString("last_wib","").isEmpty()?""
+         :" • "+wd.optString("last_wib")+" WIB")
+       +(wd.optString("last_detail","").isEmpty()?""
+         :"\n"+wd.optString("last_detail"))
+       +(wd.optString("blocked","").isEmpty()?""
+         :"\n⛔ Diblokir: "+wd.optString("blocked")
+           +" — bereskan manual di web, lalu Reset blokir/cooldown WD")
+       +(wd.optString("cooldown_wib","").isEmpty()?""
+         :"\n⏳ Cooldown anti dobel, coba lagi "
+           +wd.optString("cooldown_wib")+" WIB (pengaman bekerja)")
+       +(wd.optBoolean("pending")
+         ?"\n⏳ WD pending di server, tahan submit baru":"");
+      wdStatusView.setText(ws);}}catch(Exception ignored){}
     loadingSettings=true;
     swPrOn.setChecked(o.optBoolean("pr_enabled",true));
     swIgOn.setChecked(o.optBoolean("ig_enabled",true));

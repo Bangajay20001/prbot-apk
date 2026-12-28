@@ -1711,6 +1711,73 @@ def _freeze_line() -> str:
     return line + " (estimasi ledger)"
 
 
+def _wd_ready(balance: float) -> dict:
+    """v2.3 WD jujur: siap-WD dari freeze ledger. Kalau ada earnings
+    beku, yang boleh disubmit cuma bagian siap (min saldo total),
+    bukan saldo total. Ledger kosong/tidak ada beku = siap=saldo."""
+    f = _freeze_estimate()
+    if f["n_beku"] or f["n_siap"]:
+        siap = min(float(balance), float(f["siap"]))
+    else:
+        siap = float(balance)
+    return {"siap": round(siap, 4), "beku": round(float(f["beku"]), 4),
+            "next_ready": f["next_ready"],
+            "next_ready_wib": (_fmt_wib(f["next_ready"])
+                               if f["next_ready"] else "")}
+
+
+def _wd_record(result: str, detail: str = "",
+               retry_at: float | None = None) -> None:
+    """Catat status WD terakhir biar UI bisa tampilkan penyebab +
+    detail server + jam coba lagi (v2.3, bukan toast generik)."""
+    try:
+        st = load_state()
+        st["wd_last"] = {"result": result, "detail": str(detail)[:500],
+                         "ts": time.time(),
+                         "retry_at": retry_at}
+        if detail and result in ("failed", "blocked", "unknown"):
+            st["wd_last_failure"] = str(detail)[:500]
+        save_state(st)
+    except Exception:
+        pass
+
+
+def _wd_detail() -> dict:
+    st = load_state(); now = time.time()
+    last = st.get("wd_last") if isinstance(st.get("wd_last"), dict) else {}
+    cool = float(st.get("wd_cooldown_until") or 0)
+    pend = st.get("wd_pending") if isinstance(
+        st.get("wd_pending"), dict) else None
+    return {
+        "blocked": str(st.get("wd_blocked") or ""),
+        "cooldown_until": cool if cool > now else 0,
+        "cooldown_wib": _fmt_wib(cool) if cool > now else "",
+        "cooldown_sisa_mnt": int((cool - now) // 60) if cool > now else 0,
+        "pending": bool(pend),
+        "last_result": str(last.get("result") or ""),
+        "last_detail": str(last.get("detail") or
+                           st.get("wd_last_failure") or ""),
+        "last_wib": _fmt_wib(float(last["ts"])) if last.get("ts") else "",
+        "retry_wib": (_fmt_wib(float(last["retry_at"]))
+                      if last.get("retry_at") else
+                      (_fmt_wib(cool) if cool > now else "")),
+    }
+
+
+def reset_wd_block() -> str:
+    """Reset blokir/cooldown WD dari app (v2.3). Pending TIDAK
+    dihapus (anti dobel-submit tetap)."""
+    st = load_state()
+    had = bool(st.get("wd_blocked") or st.get("wd_cooldown_until")
+               or st.get("wd_unknown"))
+    st.pop("wd_blocked", None); st.pop("wd_cooldown_until", None)
+    st.pop("wd_unknown", None); save_state(st)
+    _wd_record("reset", "blokir/cooldown direset manual dari app")
+    return ("Blokir/cooldown WD direset. Pending (kalau ada) tetap "
+            "ditahan anti dobel." if had else
+            "Tidak ada blokir/cooldown WD aktif.")
+
+
 def _tugas_max_lines(st: dict | None = None) -> list:
     """Cara kerja tugas max, terverifikasi vs belum diketahui.
     Dipakai menu 18 + info withdraw biar tidak nebak-nebak."""
@@ -4041,12 +4108,15 @@ def _maybe_auto_withdraw_locked(pr, balance, cfg, dry_run):
     if st.get("wd_blocked") and not dry_run:
         log(f"auto-WD diblokir: {st['wd_blocked']} — selesaikan manual "
             f"di dashboard, lalu menu Auto WD untuk aktifkan lagi")
+        _wd_record("blocked", str(st["wd_blocked"]))
         return "blocked"
     if float(st.get("wd_cooldown_until") or 0) > now and not dry_run:
         _until = datetime.fromtimestamp(
             float(st["wd_cooldown_until"])).strftime("%d %b %H:%M")
         log(f"auto-WD tahan dulu: cooldown sampai {_until} "
             f"(anti dobel sesudah submit/gagal, pengaman bekerja)")
+        _wd_record("cooldown", f"cooldown sampai {_until} WIB",
+                   float(st["wd_cooldown_until"]))
         return "cooldown"
     if balance < cfg["threshold"] and not dry_run:
         return "below"
@@ -4085,6 +4155,20 @@ def _maybe_auto_withdraw_locked(pr, balance, cfg, dry_run):
                 balance = fresh
         except Exception:
             pass
+    # v2.3: jangan submit pakai saldo total kalau sebagian beku.
+    _ready = _wd_ready(balance)
+    if not dry_run and _ready["beku"] > 0 and \
+            _ready["siap"] < cfg["threshold"]:
+        msg = (f"siap WD ${_ready['siap']:.4f} di bawah ambang "
+               f"${cfg['threshold']:.2f}, beku ${_ready['beku']:.4f}"
+               + (f", berikutnya cair {_ready['next_ready_wib']} WIB"
+                  if _ready["next_ready_wib"] else ""))
+        log(f"auto-WD tahan dulu: {msg} (freeze 24-48 jam, "
+            f"pengaman bekerja, bukan gagal)")
+        _wd_record("frozen", msg, _ready["next_ready"])
+        return "frozen"
+    if _ready["beku"] > 0:
+        balance = _ready["siap"]
     candidates = []
     if saved:
         candidates.append((saved["method"], saved["address"],
@@ -4140,7 +4224,10 @@ def _maybe_auto_withdraw_locked(pr, balance, cfg, dry_run):
         if not isinstance(res, dict):
             res = {"error": str(res)}
         last = f"HTTP {status}, {result_text(res)}"
-        if status in (404, 405):
+        if status in (404, 405) or any(k in last.lower() for k in
+                ("route not found", "endpoint not found",
+                 "unknown endpoint", "no such route",
+                 "method not allowed")):
             continue  # endpoint bukan ini, belum ada yang tersubmit
         # Respons pertama non-404/405 = berhenti, jangan coba lain
         # (request mungkin sudah tercatat; anti dobel-submit).
@@ -4159,6 +4246,7 @@ def _maybe_auto_withdraw_locked(pr, balance, cfg, dry_run):
                     "method": method,
                     "address_masked": _mask_addr(address),
                     "source": source, "detail": last})
+            _wd_record("submitted", last, now + 24 * 3600)
             log(f"auto-WD TERKIRIM ${amount:.2f} {meta['label']} ke "
                 f"{_mask_addr(address)}. Security hold 5 menit lalu "
                 f"antre payout; cek Wallet di dashboard.")
@@ -4170,6 +4258,7 @@ def _maybe_auto_withdraw_locked(pr, balance, cfg, dry_run):
             save_state(st)
             ledger({"event": "auto_wd_blocked_2fa", "kind": kind,
                     "detail": last})
+            _wd_record("blocked", f"{blocked_msg} ({last})")
             log(f"auto-WD berhenti: {blocked_msg}. Selesaikan manual "
                 f"di dashboard (Wallet -> Withdraw), lalu aktifkan "
                 f"lagi di menu Auto WD.")
@@ -4187,17 +4276,21 @@ def _maybe_auto_withdraw_locked(pr, balance, cfg, dry_run):
         save_state(st)
         ledger({"event": "auto_wd_failed", "kind": kind,
                 "detail": last})
+        _wd_record("unknown" if kind == "unknown" else
+                   ("pending" if kind == "pending" else "failed"),
+                   f"{kind}: {last}", now + cooldown)
         log(f"auto-WD gagal ({kind}), cooldown "
             f"{cooldown // 60} menit: {last}")
         return "unknown" if kind == "unknown" else \
             ("pending" if kind == "pending" else "failed")
     st = load_state()
-    st["wd_cooldown_until"] = now + 6 * 3600
+    st["wd_cooldown_until"] = now + 30 * 60
     st["wd_last_failure"] = "semua kandidat endpoint 404/405: " + last
     save_state(st)
     ledger({"event": "auto_wd_failed", "detail": st["wd_last_failure"]})
+    _wd_record("failed", st["wd_last_failure"], now + 30 * 60)
     log("auto-WD gagal: endpoint withdraw tidak ketemu (semua "
-        "kandidat 404/405), cooldown 6 jam. Submit manual di "
+        "kandidat 404/405), cooldown 30 menit. Submit manual di "
         "dashboard Wallet -> Withdraw.")
     return "failed"
 
@@ -5745,6 +5838,7 @@ def _wd_status_line() -> str:
         "submitted": "TERKIRIM, menunggu paid",
         "pending": "WD pending di server, tahan submit baru",
         "below": f"saldo di bawah ambang ${cfg['threshold']:.2f}",
+        "frozen": "siap WD belum cukup, sisanya beku freeze 24-48 jam",
         "cooldown": "tahan dulu, cooldown anti dobel (pengaman bekerja)",
         "blocked": "diblokir (2FA/email/alamat), selesaikan manual",
         "no_method": "saldo cukup tapi metode payout belum ada",

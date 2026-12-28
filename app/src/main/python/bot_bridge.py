@@ -124,7 +124,7 @@ def dashboard_json(files_dir, force=False):
            "session": "", "auto_wd": False, "suspended": False,
            "hari_ini": None, "progress": None, "unknown": None,
            "sumber": "", "sinkron": "", "truncated": False,
-           "wd_status": "", "pr_enabled": True, "ig_enabled": True,
+           "wd_status": "", "wd_detail": {}, "pr_enabled": True, "ig_enabled": True,
            "hari_ini_reward": None, "kemarin_reward": None,
            "pct_vs_kemarin": None, "pending_review_usd": None,
            "total_ditarik": None, "jumlah_wd": None,
@@ -158,6 +158,7 @@ def dashboard_json(files_dir, force=False):
         out["session"] = bot._session_status_line()
         out["auto_wd"] = bool(bot._wd_config()["enabled"])
         out["wd_status"] = bot._wd_status_line()
+        out["wd_detail"] = bot._wd_detail()
         out["suspended"] = bool(bot._suspended_info())
     except Exception:
         pass
@@ -419,9 +420,45 @@ def withdraw_info(files_dir):
     bot = _bind(files_dir); bot._config_cache = None
     cfg = bot._wd_config(); addr = cfg.get("address") or ""
     masked = (addr[:6]+"…"+addr[-4:]) if len(addr)>12 else (addr or "alamat tersimpan di pr.social")
+    thr = bot._wd_effective_threshold(cfg, cfg["method"])
+    bal = None
+    try:
+        _, me = bot.PrWeb().me()
+        bal = float((me.get("user") or me).get("balance") or 0)
+    except Exception:
+        pass
+    ready = bot._wd_ready(bal) if bal is not None else {
+        "siap": None, "beku": None, "next_ready_wib": ""}
+    det = bot._wd_detail()
+    can = bool(bal is not None and ready["siap"] is not None
+               and ready["siap"] >= thr and not det["blocked"]
+               and not det["cooldown_until"] and not det["pending"])
+    if det["blocked"]:
+        reason = "Diblokir: " + det["blocked"]
+    elif det["pending"]:
+        reason = "WD pending di server, tahan submit baru"
+    elif det["cooldown_until"]:
+        reason = f"Cooldown anti dobel, coba lagi {det['cooldown_wib']} WIB"
+    elif bal is None:
+        reason = "Saldo server belum kebaca"
+    elif ready["siap"] < thr:
+        reason = (f"Siap WD ${ready['siap']:.4f} di bawah ambang "
+                  f"${thr:.2f}; beku ${ready['beku']:.4f}"
+                  + (f", berikutnya cair {ready['next_ready_wib']} WIB"
+                     if ready["next_ready_wib"] else ""))
+    else:
+        reason = "Siap withdraw"
     return json.dumps({"method": cfg["method"], "address": masked,
-                       "threshold": bot._wd_effective_threshold(cfg, cfg["method"]),
+                       "threshold": thr, "balance": bal,
+                       "siap": ready["siap"], "beku": ready["beku"],
+                       "next_ready": ready["next_ready_wib"],
+                       "can_withdraw": can, "reason": reason,
+                       "wd_detail": det,
                        "auto_wd": bool(cfg["enabled"])})
+
+def reset_wd(files_dir):
+    bot = _bind(files_dir); bot._config_cache = None
+    return bot.reset_wd_block()
 
 def withdraw_now(files_dir):
     bot = _bind(files_dir)
@@ -439,6 +476,13 @@ def withdraw_now(files_dir):
         if bal < thr:
             return (f"Saldo ${bal:.4f} di bawah ambang WD "
                     f"${thr:.2f}, belum bisa withdraw")
+        ready = bot._wd_ready(bal)
+        if ready["beku"] > 0 and ready["siap"] < thr:
+            return (f"Belum bisa WD: siap ${ready['siap']:.4f} di "
+                    f"bawah ambang ${thr:.2f}, beku "
+                    f"${ready['beku']:.4f} freeze 24-48 jam"
+                    + (f", berikutnya cair {ready['next_ready_wib']} WIB"
+                       if ready["next_ready_wib"] else ""))
         # tombol manual = niat eksplisit: aktifkan lalu submit
         # lewat jalur auto-WD yang sama (lock/pending/cooldown aman)
         was = bool(cfg["enabled"])
@@ -454,13 +498,20 @@ def withdraw_now(files_dir):
             "submitted": "Withdraw TERKIRIM, menunggu paid",
             "pending": "WD pending di server, tahan submit baru",
             "below": "Saldo di bawah ambang, belum submit",
-            "cooldown": "Cooldown sesudah submit/gagal, coba lagi nanti",
+            "frozen": "Siap WD belum cukup, sisanya beku freeze",
+            "cooldown": "Cooldown anti dobel (pengaman bekerja)",
             "blocked": "Diblokir (2FA/email/alamat), selesaikan manual di dashboard pr.social",
             "no_method": "Metode payout belum ada, atur dulu di pr.social",
-            "failed": "Submit gagal, cooldown aktif (lihat log)",
+            "failed": "Submit gagal",
             "unknown": "Status submit tidak tahu, tahan anti dobel",
             "off": "Auto-WD mati",
         }.get(hasil, f"Hasil withdraw: {hasil}")
+        det = bot._wd_detail()
+        if hasil in ("failed", "blocked", "unknown", "cooldown",
+                     "pending", "frozen") and det["last_detail"]:
+            pesan += f" — {det['last_detail']}"
+            if det["retry_wib"]:
+                pesan += f". Coba lagi {det['retry_wib']} WIB"
         return pesan
     except SystemExit as e:
         return f"Withdraw gagal: {e}"
