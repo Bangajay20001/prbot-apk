@@ -14,7 +14,7 @@ public class MainActivity extends Activity {
  EditText igCookie,prToken,igUser,logSearch,queueSearch,histSearch;
  TextView headerSub,heroBalance,heroSync,statusPill,heartbeatView,detailView;
  TextView bgNotif,bgBattery,bgService,bgOem,budgetFollow,budgetLike;
- TextView freezeBeku,freezeSiap,freezeNext,logSummary,step1Status,step2Status,wdStatusView;
+ TextView freezeBeku,freezeSiap,freezeNext,logSummary,step1Status,step2Status,wdStatusView,wdServerView;
  TextView[] statVals=new TextView[4],statSubs=new TextView[4];
  TextView[] walletVals=new TextView[4],walletSubs=new TextView[4];
  TextView[] workerVals=new TextView[4],workerSubs=new TextView[4];
@@ -447,6 +447,16 @@ public class MainActivity extends Activity {
   LinearLayout.LayoutParams wlp=new LinearLayout.LayoutParams(-1,-2);
   wlp.setMargins(0,dp(10),0,dp(10));d.addView(wd,wlp);
   wd.setOnClickListener(v->confirmWithdraw());
+  // v2.6 kartu STATUS WD SERVER: pill status + jumlah/metode +
+  // jam submit/cek terakhir/cek berikutnya, dari vonis server.
+  LinearLayout wsc=card(d);
+  wsc.addView(tv("STATUS WD SERVER",11,MUT,true));
+  wdServerView=tv("● BELUM TERDETEKSI — tekan CEK STATUS WD SEKARANG",14,AMBER,true);
+  wsc.addView(wdServerView);
+  Button wdCheck=btn("CEK STATUS WD SEKARANG",BLUE,Color.WHITE);
+  LinearLayout.LayoutParams wclp=new LinearLayout.LayoutParams(-1,-2);
+  wclp.setMargins(0,dp(10),0,dp(2));wsc.addView(wdCheck,wclp);
+  wdCheck.setOnClickListener(v->checkWdNow());
   wdStatusView=tv("Status WD terakhir: -",12,MUT,false);d.addView(wdStatusView);
   Button wdCopy=btn("Salin detail WD",CARD,INK);d.addView(wdCopy);
   wdCopy.setOnClickListener(v->{ClipboardManager cm=
@@ -515,7 +525,7 @@ public class MainActivity extends Activity {
    bg(()->{String cc=py("check_session",getFilesDir().getAbsolutePath());
     h.post(()->{toast(cc);refreshDash(true);refreshProfiles();});});});
   d.addView(tv("Rename / hapus / reset suspend per profil di kartu profil di atas. "
-   +"Versi 2.5 budget follow 65/jam. Update install menimpa, config aman.",
+   +"Versi 2.6 deteksi paid WD + budget follow 65/jam. Update install menimpa, config aman.",
    11,MUT,false));
  }
 
@@ -612,6 +622,35 @@ public class MainActivity extends Activity {
    toast("Cek Auto-start / Mulai otomatis di pengaturan HP, izinkan pr.social Bot");
   }catch(Exception e){toast("Buka Pengaturan > Aplikasi > pr.social Bot");}}
 
+ void paintWdServer(JSONObject wd){
+  if(wd==null||wdServerView==null)return;
+  String st=wd.optString("server_status","BELUM TERDETEKSI");
+  int col=st.equals("PAID")?GREEN:st.equals("DITOLAK")?RED:AMBER;
+  String txt="● "+st
+   +(wd.isNull("server_amount")?""
+     :String.format(Locale.US,"  $%.2f",wd.optDouble("server_amount")))
+   +(wd.optString("server_method","").isEmpty()?""
+     :"  "+wd.optString("server_method"))
+   +(wd.optString("server_submit_wib","").isEmpty()?""
+     :"\nSubmit: "+wd.optString("server_submit_wib")+" WIB")
+   +(wd.optString("server_checked_wib","").isEmpty()?""
+     :"\nCek terakhir: "+wd.optString("server_checked_wib")+" WIB")
+   +(wd.optString("server_next_check_wib","").isEmpty()?""
+     :"\nCek berikutnya: "+wd.optString("server_next_check_wib")+" WIB")
+   +(wd.optString("server_detail","").isEmpty()?""
+     :"\n"+wd.optString("server_detail"));
+  wdServerView.setText(txt);wdServerView.setTextColor(col);}
+ void checkWdNow(){toast("Cek status WD ke server…");
+  if(wdServerView!=null)wdServerView.setText("● MENGECEK SERVER…");
+  bg(()->{try{JSONObject o=new JSONObject(
+    py("wd_check_now",getFilesDir().getAbsolutePath()));
+   JSONObject det=o.optJSONObject("wd_detail");
+   h.post(()->{paintWdServer(det);
+    toast(det==null?"Status WD belum terdeteksi"
+      :"Status WD server: "+det.optString("server_status"));
+    refreshDash(true);});
+  }catch(Exception e){h.post(()->toast("Cek status WD gagal: "
+    +e.getMessage()));}});}
  void confirmWithdraw(){toast("Cek metode withdraw…");
   bg(()->{try{JSONObject o=new JSONObject(
     py("withdraw_info",getFilesDir().getAbsolutePath()));
@@ -874,11 +913,11 @@ public class MainActivity extends Activity {
          :"\n⛔ Diblokir: "+wd.optString("blocked")
            +" — bereskan manual di web, lalu Reset blokir/cooldown WD")
        +(wd.optString("cooldown_wib","").isEmpty()?""
-         :"\n⏳ Cooldown anti dobel, coba lagi "
-           +wd.optString("cooldown_wib")+" WIB (pengaman bekerja)")
+         :"\n⏳ Cooldown jeda pendek, coba lagi "
+           +wd.optString("cooldown_wib")+" WIB (status server sudah dicek)")
        +(wd.optBoolean("pending")
-         ?"\n⏳ WD pending di server, tahan submit baru":"");
-      wdStatusView.setText(ws);}}catch(Exception ignored){}
+         ?"\n⏳ WD pending, cek status server tiap 5 menit (anti dobel)":"");
+      wdStatusView.setText(ws);paintWdServer(wd);}}catch(Exception ignored){}
     loadingSettings=true;
     swPrOn.setChecked(o.optBoolean("pr_enabled",true));
     swIgOn.setChecked(o.optBoolean("ig_enabled",true));

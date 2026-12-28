@@ -1743,17 +1743,33 @@ def _wd_record(result: str, detail: str = "",
 
 
 def _wd_detail() -> dict:
+    """Detail WD lokal + status server terakhir yang terdeteksi
+    (v2.6). Tidak fetch network di sini (dashboard sering manggil);
+    status server diisi _reconcile_wd_server saat cek auto-WD /
+    tombol CEK STATUS WD SEKARANG / withdraw_info."""
     st = load_state(); now = time.time()
     last = st.get("wd_last") if isinstance(st.get("wd_last"), dict) else {}
     cool = float(st.get("wd_cooldown_until") or 0)
     pend = st.get("wd_pending") if isinstance(
         st.get("wd_pending"), dict) else None
+    unk = st.get("wd_unknown") if isinstance(
+        st.get("wd_unknown"), dict) else None
+    local = pend or unk
+    srv = st.get("wd_server") if isinstance(
+        st.get("wd_server"), dict) else {}
+    nxt = float(srv.get("next_check_ts") or
+                st.get("wd_next_check") or 0)
+    submit_ts = float(srv.get("submit_ts") or
+                      (local or {}).get("ts") or 0)
     return {
         "blocked": str(st.get("wd_blocked") or ""),
         "cooldown_until": cool if cool > now else 0,
         "cooldown_wib": _fmt_wib(cool) if cool > now else "",
         "cooldown_sisa_mnt": int((cool - now) // 60) if cool > now else 0,
         "pending": bool(pend),
+        "unknown": bool(unk),
+        "pending_amount": (local or {}).get("amount"),
+        "pending_method": str((local or {}).get("method") or ""),
         "last_result": str(last.get("result") or ""),
         "last_detail": str(last.get("detail") or
                            st.get("wd_last_failure") or ""),
@@ -1761,6 +1777,18 @@ def _wd_detail() -> dict:
         "retry_wib": (_fmt_wib(float(last["retry_at"]))
                       if last.get("retry_at") else
                       (_fmt_wib(cool) if cool > now else "")),
+        # v2.6 STATUS WD SERVER
+        "server_status": str(srv.get("status") or "BELUM TERDETEKSI"),
+        "server_matched": bool(srv.get("matched")),
+        "server_amount": srv.get("amount"),
+        "server_method": str(srv.get("method") or ""),
+        "server_detail": str(srv.get("detail") or ""),
+        "server_submit_wib": _fmt_wib(submit_ts) if submit_ts else "",
+        "server_checked_wib": (_fmt_wib(float(srv["checked_ts"]))
+                               if srv.get("checked_ts") else ""),
+        "server_next_check_wib": (_fmt_wib(nxt)
+                                  if nxt > now else ""),
+        "server_next_check_ts": nxt if nxt > now else 0,
     }
 
 
@@ -1771,7 +1799,8 @@ def reset_wd_block() -> str:
     had = bool(st.get("wd_blocked") or st.get("wd_cooldown_until")
                or st.get("wd_unknown"))
     st.pop("wd_blocked", None); st.pop("wd_cooldown_until", None)
-    st.pop("wd_unknown", None)
+    st.pop("wd_unknown", None); st.pop("wd_next_check", None)
+    st.pop("wd_check_backoff", None)
     pend = st.get("wd_pending") if isinstance(st.get("wd_pending"), dict) else None
     if pend and time.time() - float(pend.get("ts") or 0) > 3600:
         st.pop("wd_pending", None); had = True
@@ -3927,68 +3956,393 @@ def _find_saved_payout(obj, depth: int = 0):
 
 _WD_PENDING_WORDS = ("pending", "processing", "in_queue", "queued",
                      "on_hold", "security_hold", "in_progress",
-                     "waiting")
+                     "waiting", "in_review", "under_review")
 _WD_PAID_WORDS = ("paid", "completed", "success", "done", "sent")
+_WD_REJECTED_WORDS = ("rejected", "cancelled", "canceled", "failed",
+                      "declined", "returned", "refunded", "error")
+# v2.6: status WD server dicek DULU sebelum cooldown lokal.
+# Cache fetch 60 detik; tombol manual memaksa cek segar.
+_WD_SERVER_CACHE = {"ts": 0.0, "saved": None, "info": None,
+                    "entries": [], "reachable": False}
+WD_RECHECK_SEC = 300          # pending/belum terdeteksi: cek ulang 5 mnt
+WD_RECHECK_MAX_SEC = 1800     # backoff belum-terdeteksi maks 30 mnt
+WD_REJECTED_GAP_SEC = 300     # ditolak: jeda 5 mnt, dana balik saldo
+
+
+def _wd_status_norm(raw: str):
+    s = str(raw or "").lower()
+    if any(w in s for w in _WD_REJECTED_WORDS):
+        return "DITOLAK"
+    if any(w in s for w in _WD_PENDING_WORDS):
+        return "PENDING"
+    if any(w in s for w in _WD_PAID_WORDS):
+        return "PAID"
+    return None
+
+
+def _wd_parse_ts(v):
+    """Epoch detik dari angka (detik/ms) atau string ISO. None
+    kalau tidak kebaca — jujur, tidak ditebak."""
+    n = _fnum(v)
+    if n is not None and n > 1e9:
+        return n / 1000.0 if n > 1e12 else n
+    if isinstance(v, str) and v.strip():
+        txt = v.strip().replace("Z", "+00:00")
+        try:
+            dt = datetime.fromisoformat(txt)
+        except ValueError:
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M",
+                        "%d.%m.%Y %H:%M", "%Y-%m-%d"):
+                try:
+                    dt = datetime.strptime(txt, fmt)
+                    break
+                except ValueError:
+                    dt = None
+            if dt is None:
+                return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc).astimezone()
+        return dt.timestamp()
+    return None
+
+
+def _wd_entry_id(obj: dict):
+    for k in ("payout_id", "withdrawal_id", "withdraw_id",
+              "transaction_id", "tx_id", "request_id", "id"):
+        v = obj.get(k)
+        if v is not None and str(v).strip():
+            return str(v)
+    return ""
+
+
+def _collect_wd_entries(obj, depth: int = 0, ctx: bool = False,
+                        out: list | None = None) -> list:
+    """Kumpulkan entri payout/withdraw dari respons wallet.
+    Hanya objek konteks payout/withdraw (status + amount), biar
+    status tugas tidak ikut terbaca. Bentuk tidak dikenal =
+    daftar kosong = BELUM TERDETEKSI, bukan tebakan paid."""
+    out = [] if out is None else out
+    if depth > 6:
+        return out
+    if isinstance(obj, dict):
+        keys = " ".join(obj.keys()).lower()
+        status_raw = str(obj.get("status") or obj.get("state") or "")
+        norm = _wd_status_norm(status_raw)
+        amount = None
+        for k in ("amount", "sum", "value", "net_amount",
+                  "payout_amount"):
+            amount = _fnum(obj.get(k))
+            if amount is not None:
+                break
+        if norm and amount is not None and (ctx or any(
+                k in keys for k in ("payout", "withdraw"))):
+            ts = None
+            for k in ("created_at", "submitted_at", "date",
+                      "timestamp", "ts", "paid_at", "completed_at",
+                      "processed_at", "updated_at", "time"):
+                ts = _wd_parse_ts(obj.get(k))
+                if ts is not None:
+                    break
+            method = " ".join(str(obj.get(k) or "") for k in
+                              ("method", "coin", "currency",
+                               "network", "type", "label", "name")
+                              ).strip()
+            reason = ""
+            for k in ("reason", "error", "message", "comment",
+                      "note"):
+                if obj.get(k):
+                    reason = str(obj[k])[:200]
+                    break
+            out.append({"id": _wd_entry_id(obj), "status": norm,
+                        "raw_status": status_raw[:60],
+                        "amount": amount, "method": method[:80],
+                        "ts": ts, "reason": reason})
+        for k, v in obj.items():
+            child_ctx = ctx or any(h in str(k).lower() for h in
+                                   ("payout", "withdraw"))
+            _collect_wd_entries(v, depth + 1, child_ctx, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _collect_wd_entries(v, depth + 1, ctx, out)
+    return out
 
 
 def _find_wd_state(obj, depth: int = 0, ctx: bool = False):
-    """Status WD dari respons wallet: 'pending'|'paid'|None.
-    Hanya objek yang konteksnya payout/withdraw (punya amount +
-    status), biar status tugas tidak ikut terbaca."""
-    if depth > 6:
+    """Kompat lama: 'pending'|'paid'|'rejected'|None dari entri
+    payout. Logika utama v2.6 pakai _collect_wd_entries +
+    pencocokan, bukan fungsi ini."""
+    entries = _collect_wd_entries(obj, depth, ctx)
+    if any(e["status"] == "PENDING" for e in entries):
+        return "pending"
+    if any(e["status"] == "PAID" for e in entries):
+        return "paid"
+    if any(e["status"] == "DITOLAK" for e in entries):
+        return "rejected"
+    return None
+
+
+def _match_wd_entry(entries: list, local: dict | None):
+    """Cocokkan entri server ke WD lokal yang ditunggu: id kalau
+    tersimpan, kalau tidak jumlah + waktu submit. Paid lama yang
+    tidak cocok TIDAK membersihkan pending baru."""
+    if not local or not entries:
         return None
-    found = None
-    if isinstance(obj, dict):
-        keys = " ".join(obj.keys()).lower()
-        status = str(obj.get("status") or obj.get("state")
-                     or "").lower()
-        has_amount = any(_fnum(obj.get(k)) is not None
-                         for k in ("amount", "sum", "value"))
-        if status and has_amount and (ctx or any(
-                k in keys for k in ("payout", "withdraw"))):
-            if any(w in status for w in _WD_PENDING_WORDS):
-                return "pending"
-            if any(w in status for w in _WD_PAID_WORDS):
-                found = "paid"
-        child_ctx = ctx or any(k in keys for k in
-                               ("payout", "withdraw"))
-        for v in obj.values():
-            r = _find_wd_state(v, depth + 1, child_ctx)
-            if r == "pending":
-                return "pending"
-            found = found or r
-    elif isinstance(obj, list):
-        for v in obj:
-            r = _find_wd_state(v, depth + 1, ctx)
-            if r == "pending":
-                return "pending"
-            found = found or r
-    return found
+    local_id = str(local.get("id") or local.get("wd_id") or "")
+    if local_id:
+        for e in entries:
+            if e.get("id") and str(e["id"]) == local_id:
+                return e
+        return None
+    amount = _fnum(local.get("amount"))
+    local_ts = _fnum(local.get("ts"))
+    if amount is None or not local_ts:
+        return None
+    now = time.time()
+    cands = []
+    for e in entries:
+        if e.get("amount") is None or e.get("ts") is None:
+            continue
+        if abs(float(e["amount"]) - amount) > 0.02:
+            continue
+        # Entri server lahir sesaat sebelum catatan lokal;
+        # toleransi 1 jam. Paid lama (hari kemarin) tidak cocok.
+        if float(e["ts"]) < local_ts - 3600:
+            continue
+        if float(e["ts"]) > now + 86400:
+            continue
+        cands.append(e)
+    if not cands:
+        return None
+    return max(cands, key=lambda e: float(e["ts"]))
+
+
+def _fetch_wd_server(pr, force: bool = False) -> dict:
+    """Fetch read-only info wallet: metode tersimpan + entri WD.
+    Cache 60 detik kecuali force (tombol manual)."""
+    now = time.time()
+    if (not force and pr is not None
+            and now - float(_WD_SERVER_CACHE.get("ts") or 0) < 60
+            and _WD_SERVER_CACHE.get("ts")):
+        return dict(_WD_SERVER_CACHE)
+    saved = None
+    info = None
+    entries: list = []
+    reachable = False
+    if pr is not None:
+        for path in WD_INFO_PATHS:
+            try:
+                status, data = pr.call("GET", path)
+            except Exception:
+                continue
+            if status != 200 or not isinstance(data, dict):
+                continue
+            reachable = True
+            if info is None and any(
+                    k in json.dumps(data)[:2000].lower()
+                    for k in ("bep20", "gram", "trx")):
+                info = data
+            entries.extend(_collect_wd_entries(data))
+            saved = saved or _find_saved_payout(data)
+            if saved and entries:
+                break
+    seen = set()
+    uniq = []
+    for e in entries:
+        key = (e.get("id"), e.get("status"), e.get("amount"),
+               e.get("ts"))
+        if key not in seen:
+            seen.add(key)
+            uniq.append(e)
+    result = {"ts": now, "saved": saved, "info": info,
+              "entries": uniq, "reachable": reachable}
+    _WD_SERVER_CACHE.update(result)
+    return dict(result)
 
 
 def _saved_payout_method(pr: "PrWeb"):
     """Cek metode payout tersimpan + status WD server (read-only).
-    Return (saved|None, info|None, wd_state pending|paid|None)."""
-    info = None
-    saved = None
-    wd_state = None
-    for path in WD_INFO_PATHS:
-        try:
-            status, data = pr.call("GET", path)
-        except Exception:
-            continue
-        if status != 200 or not isinstance(data, dict):
-            continue
-        if info is None and any(k in json.dumps(data)[:2000].lower()
-                                for k in ("bep20", "gram", "trx")):
-            info = data
-        wd_state = wd_state or _find_wd_state(data)
-        if wd_state == "pending" and saved:
-            break
-        saved = saved or _find_saved_payout(data)
-        if saved and wd_state:
-            break
-    return saved, info, wd_state
+    Return (saved|None, info|None, wd_state)."""
+    got = _fetch_wd_server(pr)
+    entries = got["entries"]
+    if any(e["status"] == "PENDING" for e in entries):
+        state = "pending"
+    elif any(e["status"] == "PAID" for e in entries):
+        state = "paid"
+    elif any(e["status"] == "DITOLAK" for e in entries):
+        state = "rejected"
+    else:
+        state = None
+    return got["saved"], got["info"], state
+
+
+def _reconcile_wd_server(pr=None, force: bool = False) -> dict:
+    """v2.6: vonis status WD dari server DULU, baru cooldown lokal.
+
+    - PAID cocok (id / jumlah+waktu) -> pending/unknown/cooldown
+      dibersihkan seketika, WD berikutnya boleh jalan.
+    - DITOLAK cocok -> bersih + jeda 5 menit.
+    - PENDING server -> tahan submit baru (anti dobel), cek
+      ulang 5 menit.
+    - BELUM TERDETEKSI + pending lokal -> tahan anti dobel, cek
+      ulang 5 menit naik bertahap maks 30 menit. Tidak submit
+      sebelum vonis server / reset manual.
+    Return dict status (tanpa alamat penuh; _saved internal)."""
+    st = load_state()
+    now = time.time()
+    pend = st.get("wd_pending") if isinstance(
+        st.get("wd_pending"), dict) else None
+    unk = st.get("wd_unknown") if isinstance(
+        st.get("wd_unknown"), dict) else None
+    local = pend or unk
+    prev = st.get("wd_server") if isinstance(
+        st.get("wd_server"), dict) else {}
+    next_check = float(st.get("wd_next_check") or
+                       prev.get("next_check_ts") or 0)
+    # Throttle cek ulang: pending/belum-terdeteksi dicek tiap
+    # 5-30 menit, bukan tiap checkpoint. Tombol manual force.
+    if local and not force and next_check > now and prev:
+        return {**prev, "hold": True, "_saved": None,
+                "cleared": "", "from_cache": True}
+    got = _fetch_wd_server(pr, force=force)
+    entries = got["entries"]
+    matched = _match_wd_entry(entries, local)
+    latest = None
+    if entries:
+        latest = max(entries, key=lambda e: float(e["ts"] or 0))
+    any_pending = next((e for e in entries
+                        if e["status"] == "PENDING"), None)
+    shown = matched or any_pending or latest
+    if matched:
+        status = matched["status"]
+    elif any_pending:
+        status = "PENDING"
+    elif latest:
+        status = latest["status"]
+    else:
+        status = "BELUM TERDETEKSI"
+    cleared = ""
+    hold = False
+    detail = ""
+    if matched and status == "PAID":
+        st.pop("wd_pending", None); st.pop("wd_unknown", None)
+        st.pop("wd_cooldown_until", None)
+        st.pop("wd_next_check", None)
+        st.pop("wd_check_backoff", None)
+        st["wd_last_paid"] = {"ts": now,
+                              "amount": matched.get("amount"),
+                              "id": matched.get("id") or ""}
+        cleared = "paid"
+        next_check = 0
+        detail = (f"WD paid terdeteksi di server "
+                  f"({_fmt_wib(now)} WIB), cooldown dibersihkan")
+        log(f"auto-WD: {detail}")
+        local = None
+    elif matched and status == "DITOLAK":
+        st.pop("wd_pending", None); st.pop("wd_unknown", None)
+        st.pop("wd_check_backoff", None)
+        st["wd_cooldown_until"] = now + WD_REJECTED_GAP_SEC
+        st["wd_next_check"] = now + WD_REJECTED_GAP_SEC
+        cleared = "rejected"
+        next_check = now + WD_REJECTED_GAP_SEC
+        detail = ("WD ditolak server"
+                  + (f": {matched['reason']}" if matched.get("reason")
+                     else "")
+                  + f", bersih, coba lagi {_fmt_wib(next_check)} WIB")
+        log(f"auto-WD: {detail}")
+        local = None
+    elif status == "PENDING":
+        hold = True
+        next_check = now + WD_RECHECK_SEC
+        st["wd_next_check"] = next_check
+        st.pop("wd_check_backoff", None)
+        # Cooldown lama (mis. 24 jam v2.5) tidak dipakai lagi:
+        # yang berlaku cek ulang 5 menit.
+        if float(st.get("wd_cooldown_until") or 0) > next_check:
+            st.pop("wd_cooldown_until", None)
+        detail = (f"WD masih pending di server, cek ulang "
+                  f"{_fmt_wib(next_check)} WIB")
+    elif local:
+        # Ada pending/unknown lokal tapi server belum memberi
+        # vonis yang cocok: anti dobel tetap, cek ulang pendek.
+        status = "BELUM TERDETEKSI"
+        hold = True
+        prev_backoff = float(st.get("wd_check_backoff") or 0)
+        backoff = (WD_RECHECK_SEC if prev_backoff < WD_RECHECK_SEC
+                   else min(prev_backoff * 2, WD_RECHECK_MAX_SEC))
+        st["wd_check_backoff"] = backoff
+        next_check = now + backoff
+        st["wd_next_check"] = next_check
+        if float(st.get("wd_cooldown_until") or 0) > next_check:
+            st.pop("wd_cooldown_until", None)
+        detail = (f"status WD belum terdeteksi di server, cek "
+                  f"ulang {_fmt_wib(next_check)} WIB (anti dobel)")
+    else:
+        next_check = 0
+        st.pop("wd_next_check", None)
+        st.pop("wd_check_backoff", None)
+        detail = ("belum ada entri WD terdeteksi di server"
+                  if status == "BELUM TERDETEKSI" else
+                  f"entri WD terakhir di server: {status}")
+    srv = {
+        "status": status,
+        "matched": bool(matched),
+        "amount": (shown or {}).get("amount") if shown else
+                  (local or {}).get("amount"),
+        "method": str((shown or {}).get("method") or
+                      (local or {}).get("method") or ""),
+        "entry_id": str((shown or {}).get("id") or ""),
+        "raw_status": str((shown or {}).get("raw_status") or ""),
+        "submit_ts": float((local or {}).get("ts") or
+                           (shown or {}).get("ts") or 0),
+        "checked_ts": now,
+        "next_check_ts": next_check,
+        "detail": detail,
+        "reachable": bool(got["reachable"]),
+    }
+    st["wd_server"] = srv
+    save_state(st)
+    if cleared == "paid":
+        _wd_record("paid", detail)
+    elif cleared == "rejected":
+        _wd_record("rejected", detail, next_check)
+    return {**srv, "hold": hold, "cleared": cleared,
+            "_saved": got["saved"], "from_cache": False}
+
+
+def check_wd_status(pr=None, force: bool = True) -> dict:
+    """Cek status WD server sekarang (tombol manual / menu
+    Termux). Return dict aman ditampilkan (tanpa alamat)."""
+    if pr is None and (env("PR_TOKEN") or env("PR_COOKIE")):
+        pr = PrWeb()
+    srv = _reconcile_wd_server(pr, force=force)
+    srv.pop("_saved", None)
+    return srv
+
+
+def _extract_wd_id(res: dict) -> str:
+    """Id WD dari respons submit kalau server memberikannya,
+    buat pencocokan persis deteksi paid/ditolak."""
+    found = [""]
+
+    def walk(obj, depth=0):
+        if found[0] or depth > 5:
+            return
+        if isinstance(obj, dict):
+            keys = " ".join(obj.keys()).lower()
+            if any(k in keys for k in ("payout", "withdraw")):
+                wid = _wd_entry_id(obj)
+                if wid:
+                    found[0] = wid
+                    return
+            for v in obj.values():
+                walk(v, depth + 1)
+        elif isinstance(obj, list):
+            for v in obj:
+                walk(v, depth + 1)
+
+    if isinstance(res, dict):
+        walk(res)
+    return found[0]
 
 
 def _wd_amount(balance: float) -> float:
@@ -4003,10 +4357,13 @@ def _classify_wd_failure(status: int, res: dict):
     pesan_blocked|None). AUDIT 2026-12-27: kata 'kode/confirm/
     email' terlalu luas (gagal biasa bisa jadi blocked permanen);
     network/5xx = status TIDAK TAHU (request mungkin tercatat)
-    -> jangan submit ulang 24 jam."""
+    -> jangan submit ulang sebelum vonis server. v2.6 cooldown
+    dipendekin semua: unknown/pending/insufficient/minimum cek
+    ulang 5 menit, gagal generik 15 menit, rate hormati
+    retry_after cap 1 jam."""
     text = json.dumps(res).lower()
     if status == 0 or status >= 500:
-        return "unknown", 24 * 3600, None
+        return "unknown", 300, None
     if any(k in text for k in ("2fa", "two-factor", "two_factor",
                                "verification code", "kode verifikasi",
                                "email code", "otp")):
@@ -4021,19 +4378,19 @@ def _classify_wd_failure(status: int, res: dict):
         return "address", 0, "alamat payout ditolak server"
     if any(k in text for k in ("pending", "already have",
                                "in progress", "active withdrawal")):
-        return "pending", 3600, None
+        return "pending", 300, None
     if any(k in text for k in ("insufficient", "not enough",
                                "low balance")):
-        return "insufficient", 1800, None
+        return "insufficient", 300, None
     if any(k in text for k in ("minimum", "too small", "min_amount",
                                "below min")):
-        return "minimum", 1800, None
+        return "minimum", 300, None
     if status == 429 or "rate" in text or "too many" in text:
         ra = res.get("retry_after") or res.get("retry_after_min")
         secs = int(ra) * (60 if res.get("retry_after_min") else 1) \
             if str(ra or "").isdigit() else 3600
-        return "rate", max(300, min(secs, 6 * 3600)), None
-    return "failed", 6 * 3600, None
+        return "rate", max(60, min(secs, 3600)), None
+    return "failed", 900, None
 
 
 class _WdLock:
@@ -4075,25 +4432,24 @@ def _wd_payload(method: str, address: str, amount: float) -> dict:
 
 
 def maybe_auto_withdraw(pr: "PrWeb", balance: float,
-                        dry_run: bool = False) -> str:
+                        dry_run: bool = False,
+                        force_check: bool = False) -> str:
     """Submit WD sekali kalau saldo >= ambang & auto-WD aktif.
 
-    AUDIT+UPGRADE 2026-12-27:
-    - lock file: auto + menu barengan tidak dobel-submit;
-    - saldo di-fetch ulang segar sebelum submit (angka pemanggil
-      bisa basi, mis. cek tiap 10 tugas);
-    - wd_pending direkonsiliasi ke server: server pending = jangan
-      submit (1 pending sekaligus); server paid = pending lokal
-      dibersihkan; server tidak tahu + pending lokal <72 jam =
-      tahan, >=72 jam boleh coba (server menolak kalau masih ada);
-    - gagal network/5xx = status tidak tahu, tahan 24 jam;
-    - metode yang bisa cair SEKARANG dipilih: tersimpan di akun
-      tetap prioritas, tapi kalau minimumnya di atas saldo dan
-      manual valid sudah cukup, manual yang dipakai (tidak macet
-      nunggu $2 padahal BEP20 $0.10 siap);
-    - klasifikasi gagal sempit (2FA/email/alamat/pending/saldo/
-      minimum/rate) dengan cooldown masing-masing, bukan semua
-      6 jam / blocked permanen.
+    v2.6 (audit cooldown 2026-12-28): status WD SERVER dicek
+    DULU sebelum cooldown lokal — paid cocok langsung
+    membersihkan cooldown/pending (tidak lagi nahan buta sampai
+    jam cooldown habis), ditolak bersih + jeda 5 menit, pending
+    server tahan anti dobel + cek ulang 5 menit, belum
+    terdeteksi tahan anti dobel + cek ulang 5-30 menit.
+    Cooldown pendek: submit sukses tanpa cooldown 24 jam,
+    gagal generik 15 menit, unknown/pending/insufficient/
+    minimum cek ulang 5 menit, endpoint 404 15 menit, rate
+    hormati retry_after cap 1 jam.
+    Tetap: lock file anti dobel antar proses, saldo segar
+    sebelum submit, metode cair-sekarang diprioritaskan,
+    klasifikasi gagal sempit, blokir 2FA/email/alamat berhenti
+    sampai beres manual.
     Return: off/below/no_method/pending/cooldown/blocked/
     submitted/failed/unknown/dry_run."""
     cfg = _wd_config()
@@ -4103,10 +4459,26 @@ def maybe_auto_withdraw(pr: "PrWeb", balance: float,
         if not lock.ok and not dry_run:
             log("auto-WD: proses lain sedang submit, skip (anti dobel)")
             return "pending"
-        return _maybe_auto_withdraw_locked(pr, balance, cfg, dry_run)
+        return _maybe_auto_withdraw_locked(
+            pr, balance, cfg, dry_run, force_check=force_check)
 
 
-def _maybe_auto_withdraw_locked(pr, balance, cfg, dry_run):
+def _maybe_auto_withdraw_locked(pr, balance, cfg, dry_run,
+                                force_check: bool = False):
+    st = load_state()
+    now = time.time()
+    has_local = bool(st.get("wd_pending") or st.get("wd_unknown"))
+    has_cooldown = float(st.get("wd_cooldown_until") or 0) > now
+    # Saldo di bawah ambang + tidak ada yang ditunggu: tidak
+    # perlu fetch server tiap checkpoint. Tapi kalau ada
+    # pending/cooldown, server tetap dicek duluan walau saldo
+    # kecil — paid harus membersihkan cooldown seketika.
+    if (balance < cfg["threshold"] and not dry_run
+            and not force_check and not has_local
+            and not has_cooldown and not st.get("wd_blocked")):
+        return "below"
+    srv = _reconcile_wd_server(pr, force=force_check)
+    saved = srv.get("_saved")
     st = load_state()
     now = time.time()
     if st.get("wd_blocked") and not dry_run:
@@ -4114,42 +4486,26 @@ def _maybe_auto_withdraw_locked(pr, balance, cfg, dry_run):
             f"di dashboard, lalu menu Auto WD untuk aktifkan lagi")
         _wd_record("blocked", str(st["wd_blocked"]))
         return "blocked"
+    if srv.get("hold") and not dry_run:
+        nxt = float(srv.get("next_check_ts") or 0)
+        log(f"auto-WD: {srv.get('detail') or srv.get('status')}")
+        if srv.get("status") == "PENDING":
+            _wd_record("pending", str(srv.get("detail") or ""),
+                       nxt or None)
+            return "pending"
+        _wd_record("unknown", str(srv.get("detail") or ""),
+                   nxt or None)
+        return "unknown"
     if float(st.get("wd_cooldown_until") or 0) > now and not dry_run:
-        _until = datetime.fromtimestamp(
-            float(st["wd_cooldown_until"])).strftime("%d %b %H:%M")
-        log(f"auto-WD tahan dulu: cooldown sampai {_until} "
-            f"(anti dobel sesudah submit/gagal, pengaman bekerja)")
+        _until = _fmt_wib(float(st["wd_cooldown_until"]))
+        log(f"auto-WD tahan dulu: cooldown sampai {_until} WIB "
+            f"(jeda pendek sesudah gagal/ditolak; status server "
+            f"sudah dicek: {srv.get('status')})")
         _wd_record("cooldown", f"cooldown sampai {_until} WIB",
                    float(st["wd_cooldown_until"]))
         return "cooldown"
     if balance < cfg["threshold"] and not dry_run:
         return "below"
-    saved, _info, server_wd = _saved_payout_method(pr)
-    # Rekonsiliasi pending lokal vs server.
-    pend = st.get("wd_pending") if isinstance(
-        st.get("wd_pending"), dict) else None
-    unknown = st.get("wd_unknown") if isinstance(
-        st.get("wd_unknown"), dict) else None
-    if server_wd == "paid" and (pend or unknown):
-        st.pop("wd_pending", None)
-        st.pop("wd_unknown", None)
-        save_state(st)
-        pend = unknown = None
-        log("auto-WD: WD sebelumnya terkonfirmasi paid di server, "
-            "catatan pending lokal dibersihkan")
-    if not dry_run:
-        if server_wd == "pending":
-            log("auto-WD: server masih punya WD pending, tidak "
-                "submit baru (1 pending sekaligus)")
-            return "pending"
-        if pend and now - float(pend.get("ts") or 0) < 72 * 3600:
-            log("auto-WD: WD lokal masih menunggu paid (<72 jam) "
-                "dan server belum konfirmasi, tahan submit baru")
-            return "pending"
-        if unknown and now - float(unknown.get("ts") or 0) < 24 * 3600:
-            log("auto-WD: submit sebelumnya statusnya tidak tahu "
-                "(network/5xx), tahan 24 jam anti dobel")
-            return "unknown"
     # Saldo segar: jangan percaya angka basi pemanggil.
     if not dry_run:
         try:
@@ -4232,22 +4588,29 @@ def _maybe_auto_withdraw_locked(pr, balance, cfg, dry_run):
         if status in (200, 201) and res.get("ok", True) and \
                 not res.get("error"):
             st = load_state()
+            # v2.6: simpan id WD buat pencocokan paid/ditolak,
+            # TANPA cooldown 24 jam — pending + cek server
+            # ulang 5 menit yang berlaku.
             st["wd_pending"] = {"ts": now, "amount": amount,
                                 "method": method,
+                                "id": _extract_wd_id(res),
                                 "address_masked": _mask_addr(address),
                                 "source": source, "detail": last}
-            st["wd_cooldown_until"] = now + 24 * 3600
+            st.pop("wd_cooldown_until", None)
             st.pop("wd_blocked", None)
             st.pop("wd_unknown", None)
+            st.pop("wd_check_backoff", None)
+            st["wd_next_check"] = now + WD_RECHECK_SEC
             save_state(st)
             ledger({"event": "auto_wd_submitted", "amount": amount,
                     "method": method,
                     "address_masked": _mask_addr(address),
                     "source": source, "detail": last})
-            _wd_record("submitted", last, now + 24 * 3600)
+            _wd_record("submitted", last, now + WD_RECHECK_SEC)
             log(f"auto-WD TERKIRIM ${amount:.2f} {meta['label']} ke "
                 f"{_mask_addr(address)}. Security hold 5 menit lalu "
-                f"antre payout; cek Wallet di dashboard.")
+                f"antre payout; status paid dicek ke server tiap "
+                f"5 menit, bukan cooldown 24 jam.")
             return "submitted"
         kind, cooldown, blocked_msg = _classify_wd_failure(status, res)
         st = load_state()
@@ -4267,9 +4630,16 @@ def _maybe_auto_withdraw_locked(pr, balance, cfg, dry_run):
         if kind == "pending":
             st["wd_pending"] = {"ts": now, "amount": amount,
                                 "method": method,
+                                "id": _extract_wd_id(res),
                                 "source": "server: pending ada",
                                 "detail": last}
-        st["wd_cooldown_until"] = now + cooldown
+        if kind in ("unknown", "pending"):
+            # Bukan cooldown buta: cek status server ulang
+            # 5 menit, anti dobel sampai ada vonis.
+            st.pop("wd_cooldown_until", None)
+            st["wd_next_check"] = now + cooldown
+        else:
+            st["wd_cooldown_until"] = now + cooldown
         st["wd_last_failure"] = last
         save_state(st)
         ledger({"event": "auto_wd_failed", "kind": kind,
@@ -4277,18 +4647,19 @@ def _maybe_auto_withdraw_locked(pr, balance, cfg, dry_run):
         _wd_record("unknown" if kind == "unknown" else
                    ("pending" if kind == "pending" else "failed"),
                    f"{kind}: {last}", now + cooldown)
-        log(f"auto-WD gagal ({kind}), cooldown "
+        log(f"auto-WD gagal ({kind}), "
+            f"{'cek status server ulang' if kind in ('unknown', 'pending') else 'cooldown'} "
             f"{cooldown // 60} menit: {last}")
         return "unknown" if kind == "unknown" else \
             ("pending" if kind == "pending" else "failed")
     st = load_state()
-    st["wd_cooldown_until"] = now + 30 * 60
+    st["wd_cooldown_until"] = now + 15 * 60
     st["wd_last_failure"] = "semua kandidat endpoint 404/405: " + last
     save_state(st)
     ledger({"event": "auto_wd_failed", "detail": st["wd_last_failure"]})
-    _wd_record("failed", st["wd_last_failure"], now + 30 * 60)
+    _wd_record("failed", st["wd_last_failure"], now + 15 * 60)
     log("auto-WD gagal: endpoint withdraw tidak ketemu (semua "
-        "kandidat 404/405), cooldown 30 menit. Submit manual di "
+        "kandidat 404/405), cooldown 15 menit. Submit manual di "
         "dashboard Wallet -> Withdraw.")
     return "failed"
 
@@ -4342,6 +4713,21 @@ def cmd_auto_wd(args) -> int:
         print(f"  WD pending     : {st['wd_pending']}")
     if st.get("wd_blocked"):
         print(f"  WD diblokir    : {st['wd_blocked']}")
+    # v2.6 STATUS WD SERVER (Termux parity kartu Saldo APK)
+    det = _wd_detail()
+    print(f"  STATUS WD SERVER: {det['server_status']}"
+          + (f" ${float(det['server_amount']):.2f}"
+             if det.get("server_amount") is not None else "")
+          + (f" {det['server_method']}" if det.get("server_method")
+             else ""))
+    if det.get("server_submit_wib"):
+        print(f"    submit {det['server_submit_wib']} WIB"
+              + (f", cek terakhir {det['server_checked_wib']} WIB"
+                 if det.get("server_checked_wib") else "")
+              + (f", cek berikutnya {det['server_next_check_wib']} WIB"
+                 if det.get("server_next_check_wib") else ""))
+    if det.get("server_detail"):
+        print(f"    {det['server_detail']}")
     if getattr(args, "dry_run", False):
         balance = float(getattr(args, "balance", 0) or 0)
         if not balance and (env("PR_TOKEN") or env("PR_COOKIE")):
@@ -4362,6 +4748,7 @@ def cmd_auto_wd(args) -> int:
     print("  3. Atur metode + alamat manual (fallback)")
     print("  4. Atur ambang")
     print("  5. Tes kering (dry-run, tidak submit)")
+    print("  6. CEK STATUS WD SEKARANG (paksa cek server)")
     print("  0. Kembali")
     try:
         choice = input("Pilih nomor: ").strip()
@@ -4421,6 +4808,17 @@ def cmd_auto_wd(args) -> int:
     elif choice == "5":
         return cmd_auto_wd(type("A", (), {"dry_run": True,
                                           "balance": 0})())
+    elif choice == "6":
+        srv = check_wd_status(force=True)
+        print(f"STATUS WD SERVER: {srv.get('status')}"
+              + (f" ${float(srv['amount']):.2f}"
+                 if srv.get("amount") is not None else "")
+              + (f" {srv['method']}" if srv.get("method") else ""))
+        if srv.get("detail"):
+            print(f"  {srv['detail']}")
+        if srv.get("next_check_ts"):
+            print(f"  cek berikutnya "
+                  f"{_fmt_wib(float(srv['next_check_ts']))} WIB")
     return 0
 
 
@@ -5845,8 +6243,17 @@ def _wd_status_line() -> str:
         "dry_run": "tes kering saja, tidak submit",
         "off": "OFF (aktifkan di menu 8)",
     }.get(_LAST_WD_RESULT)
-    return f"ON, {hasil}" if hasil else \
+    base = f"ON, {hasil}" if hasil else \
         f"ON, ambang ${cfg['threshold']:.2f} (cek saat menu dibuka)"
+    try:
+        det = _wd_detail()
+        if det.get("server_checked_wib"):
+            base += (f" | server: {det['server_status']}"
+                     + (f", cek ulang {det['server_next_check_wib']} WIB"
+                        if det.get("server_next_check_wib") else ""))
+    except Exception:
+        pass
+    return base
 
 
 def _log_balance() -> float | None:

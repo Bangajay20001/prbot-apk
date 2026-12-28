@@ -429,15 +429,22 @@ def withdraw_info(files_dir):
         pass
     ready = bot._wd_ready(bal) if bal is not None else {
         "siap": None, "beku": None, "next_ready_wib": ""}
+    # v2.6: status WD server dicek segar DULU — paid cocok
+    # membersihkan cooldown basi, can_withdraw ikut vonis server.
+    try:
+        srv = bot.check_wd_status(bot.PrWeb(), force=True)
+    except Exception:
+        srv = {}
     det = bot._wd_detail()
     can = bool(bal is not None and bal >= thr and not det["blocked"]
-               and not det["cooldown_until"] and not det["pending"])
+               and not det["cooldown_until"] and not srv.get("hold"))
     if det["blocked"]:
         reason = "Diblokir: " + det["blocked"]
-    elif det["pending"]:
-        reason = "WD pending di server, tahan submit baru"
+    elif srv.get("hold"):
+        reason = str(srv.get("detail") or
+                     "WD pending di server, tahan submit baru")
     elif det["cooldown_until"]:
-        reason = f"Cooldown anti dobel, coba lagi {det['cooldown_wib']} WIB"
+        reason = f"Cooldown jeda pendek, coba lagi {det['cooldown_wib']} WIB (status server: {det['server_status']})"
     elif bal is None:
         reason = "Saldo server belum kebaca"
     elif bal < thr:
@@ -449,12 +456,25 @@ def withdraw_info(files_dir):
                        "siap": ready["siap"], "beku": ready["beku"],
                        "next_ready": ready["next_ready_wib"],
                        "can_withdraw": can, "reason": reason,
-                       "wd_detail": det,
+                       "wd_detail": det, "wd_server": srv,
                        "auto_wd": bool(cfg["enabled"])})
 
 def reset_wd(files_dir):
     bot = _bind(files_dir); bot._config_cache = None
     return bot.reset_wd_block()
+
+def wd_check_now(files_dir):
+    """Tombol CEK STATUS WD SEKARANG: paksa cek server segar
+    (lewati cache 60 detik + jadwal cek ulang), hasil langsung
+    tampil di kartu STATUS WD SERVER."""
+    bot = _bind(files_dir); bot._config_cache = None
+    try:
+        srv = bot.check_wd_status(bot.PrWeb(), force=True)
+    except Exception as e:
+        srv = {"status": "BELUM TERDETEKSI",
+               "detail": f"cek server gagal: {type(e).__name__}: {e}"}
+    return json.dumps({"wd_server": srv,
+                       "wd_detail": bot._wd_detail()})
 
 def withdraw_now(files_dir):
     bot = _bind(files_dir)
@@ -479,21 +499,21 @@ def withdraw_now(files_dir):
         bot._save_wd_config(WD_ENABLED=True)
         bot._config_cache = None
         try:
-            hasil = bot.maybe_auto_withdraw(pr, bal)
+            hasil = bot.maybe_auto_withdraw(pr, bal, force_check=True)
         finally:
             if not was:  # manual tidak menyalakan Auto-WD permanen
                 bot._save_wd_config(WD_ENABLED=False)
                 bot._config_cache = None
         pesan = {
             "submitted": "Withdraw TERKIRIM, menunggu paid",
-            "pending": "WD pending di server, tahan submit baru",
+            "pending": "WD masih pending di server, tahan submit baru, cek ulang 5 menit",
             "below": "Saldo di bawah ambang, belum submit",
             "frozen": "Siap WD belum cukup, sisanya beku freeze",
-            "cooldown": "Cooldown anti dobel (pengaman bekerja)",
+            "cooldown": "Cooldown jeda pendek sesudah gagal/ditolak (status server sudah dicek)",
             "blocked": "Diblokir (2FA/email/alamat), selesaikan manual di dashboard pr.social",
             "no_method": "Metode payout belum ada, atur dulu di pr.social",
             "failed": "Submit gagal",
-            "unknown": "Status submit tidak tahu, tahan anti dobel",
+            "unknown": "Status WD belum terdeteksi di server, tahan anti dobel, cek ulang 5-30 menit",
             "off": "Auto-WD mati",
         }.get(hasil, f"Hasil withdraw: {hasil}")
         det = bot._wd_detail()
