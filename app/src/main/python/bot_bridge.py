@@ -255,9 +255,9 @@ def run_bot(files_dir, jeda_min, jeda_max, mode,
         print(f"ERROR: {e}", flush=True)
         _write_status(files_dir, "berhenti", str(e))
         return 2
-    except Exception:
-        print(traceback.format_exc(), flush=True)
-        _write_status(files_dir, "berhenti", "error, lihat log")
+    except Exception as e:
+        bot._write_crash(e)
+        _write_status(files_dir, "berhenti", f"error {type(e).__name__}, lihat log")
         return 1
 
 def _write_status(files_dir, state, detail=""):

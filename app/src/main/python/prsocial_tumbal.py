@@ -31,7 +31,7 @@ Mode:
   accounts        akun terhubung + status confirm/limits IG
   run-one         ambil 1 order -> aksi IG -> verifikasi -> /check
   run-loop        loop berbatas --max N, jeda --jeda MIN-MAX detik
-  auto            FULL AUTO loop tanpa batas (Ctrl+C berhenti bersih);
+  auto            FULL AUTO loop tanpa batas (STOP berhenti bersih);
                   --max N opsional, --jeda MIN-MAX (default 120-240)
   balance         saldo (butuh PRSOCIAL_WEB_TOKEN; API publik: tidak ada)
   withdraw-check  info minimum/metode/hold; TIDAK submit withdraw
@@ -217,6 +217,19 @@ def _write_daily_log(ts: str, msg: str) -> None:
     except Exception:
         pass
 
+
+def _write_crash(exc: BaseException) -> None:
+    """v1.9: traceback penuh ke crash.log, log cuma satu baris."""
+    import traceback as _tb
+    try:
+        f = HERE / "crash.log"
+        with f.open("a", encoding="utf-8") as fh:
+            fh.write("".join(_tb.format_exception(type(exc), exc, exc.__traceback__)))
+            fh.write("\n---\n")
+    except Exception:
+        pass
+    log(f"ERROR tak terduga: {type(exc).__name__}: {exc} "
+        f"(detail lengkap di crash.log, ketuk kartu ini)")
 
 def log(msg: str) -> None:
     ts = datetime.now(timezone.utc).astimezone().strftime("%H:%M:%S")
@@ -3998,6 +4011,10 @@ def _maybe_auto_withdraw_locked(pr, balance, cfg, dry_run):
             f"di dashboard, lalu menu Auto WD untuk aktifkan lagi")
         return "blocked"
     if float(st.get("wd_cooldown_until") or 0) > now and not dry_run:
+        _until = datetime.fromtimestamp(
+            float(st["wd_cooldown_until"])).strftime("%d %b %H:%M")
+        log(f"auto-WD tahan dulu: cooldown sampai {_until} "
+            f"(anti dobel sesudah submit/gagal, pengaman bekerja)")
         return "cooldown"
     if balance < cfg["threshold"] and not dry_run:
         return "below"
@@ -5414,7 +5431,7 @@ def _run_one_web_detail(action_want: str,
             else:
                 _record_follow(st, "already")
             _clear_lookup_429(st)
-            log(f"follow @{target} terverifikasi (already={already})")
+            log(f"follow @{target} terverifikasi" + (" (sudah follow sebelumnya)" if already else ""))
         else:
             media_id = ig.media_id_from_url(url)
             with spinner("buka postingan..."):
@@ -5444,7 +5461,7 @@ def _run_one_web_detail(action_want: str,
                 if not ok:
                     raise RuntimeError("like belum terverifikasi")
             _record_like(st, "already" if already else "ok")
-            log(f"like terverifikasi (already={already})")
+            log("like terverifikasi" + (" (sudah like sebelumnya)" if already else ""))
     except IGLookupRateLimit as e:
         # 429 lookup: bukan block akun, tapi WAJIB backoff lookup
         # biar tidak cancel beruntun bakar slot.
@@ -5642,7 +5659,7 @@ def _sleep_countdown(seconds: float, label: str) -> None:
         left = total
         log(f"{label}: tunggu {int(left)}s "
             f"({int(left) // 60}m{int(left) % 60:02d}d), "
-            f"Ctrl+C berhenti")
+            f"STOP berhenti")
         _last_log = left
         while left > 0:
             _check_stop()
@@ -5692,7 +5709,7 @@ def _wd_status_line() -> str:
         "submitted": "TERKIRIM, menunggu paid",
         "pending": "WD pending di server, tahan submit baru",
         "below": f"saldo di bawah ambang ${cfg['threshold']:.2f}",
-        "cooldown": "cooldown sesudah submit/gagal, tahan dulu",
+        "cooldown": "tahan dulu, cooldown anti dobel (pengaman bekerja)",
         "blocked": "diblokir (2FA/email/alamat), selesaikan manual",
         "no_method": "saldo cukup tapi metode payout belum ada",
         "failed": "submit gagal, cooldown (lihat log)",
@@ -5841,6 +5858,7 @@ def cmd_auto(args) -> int:
     reward = 0.0
     backoff = 60.0
     gagal_beruntun = 0
+    error_beruntun = 0
     try:
         _cfg0 = _wd_config()
         _thr0 = _wd_effective_threshold(_cfg0, _cfg0["method"])
@@ -5863,7 +5881,7 @@ def cmd_auto(args) -> int:
            load_state().get("tanpa_like") else ""))
     log(f"jeda antar tugas acak {lo}-{hi}s, "
         f"{'tanpa batas' if not max_n else f'maks {max_n} tugas'}, "
-        f"Ctrl+C berhenti bersih. Di Termux pakai termux-wake-lock "
+        f"STOP berhenti bersih. Di Termux pakai termux-wake-lock "
         f"biar HP tidak tidur.")
     if brutal_awet_enabled(args):
         log("mode Brutal+Awet ON: burst 8-12 tugas + micro-pause "
@@ -5915,9 +5933,36 @@ def cmd_auto(args) -> int:
                 f"{f'/{max_n}' if max_n else ''} "
                 f"(sukses {sukses}, gagal {gagal}, "
                 f"estimasi ${reward:.4f}) ===")
-            rc, outcome, rew, wait = _run_one_web_detail(
-                action, bool(getattr(args, "tanpa_like", False)) or
-                bool(load_state().get("tanpa_like")))
+            try:
+                rc, outcome, rew, wait = _run_one_web_detail(
+                    action, bool(getattr(args, "tanpa_like", False)) or
+                    bool(load_state().get("tanpa_like")))
+            except KeyboardInterrupt:
+                raise
+            except Exception as _e:
+                # v1.9: satu error tak terduga TIDAK membunuh grind
+                _write_crash(_e)
+                try:
+                    _st = load_state()
+                    if _pending_cancel_ids(_st):
+                        _cleanup_pending(PrWeb(), _st)
+                except Exception:
+                    pass
+                gagal += 1
+                error_beruntun += 1
+                session.record(False)
+                if error_beruntun >= 5:
+                    log("STOP AUTO: 5x error tak terduga beruntun, "
+                        "berhenti jujur. Detail di crash.log")
+                    break
+                _bo = min(30 * error_beruntun, 180)
+                log(f"tugas ke-{percobaan} error, grind lanjut "
+                    f"sesudah backoff {_bo} detik "
+                    f"(error beruntun {error_beruntun}/5)")
+                _sleep_countdown(_bo, "backoff error tak terduga")
+                continue
+            if outcome == "success":
+                error_beruntun = 0
             if outcome == "success":
                 dead_strikes = 0
                 sukses += 1
@@ -6028,7 +6073,7 @@ def cmd_auto(args) -> int:
                     _w, _lbl = _next_task_wait(load_state(), lo, hi)
                     _sleep_with_prefetch(_w, _lbl)
     except KeyboardInterrupt:
-        log("Ctrl+C diterima, berhenti bersih...")
+        log("STOP diterima, berhenti bersih...")
         try:
             pr = PrWeb()
             st = load_state()
@@ -6417,7 +6462,7 @@ def main() -> int:
                          "Like only menimpanya)")
     _add_action_mode_args(lp)
     ap = sub.add_parser("auto", help="FULL AUTO loop tanpa batas "
-                        "(Ctrl+C berhenti bersih)")
+                        "(STOP berhenti bersih)")
     ap.add_argument("--max", type=int, default=0,
                     help="batas tugas (default 0 = tanpa batas)")
     ap.add_argument("--jeda", type=parse_jeda, default=(120, 240),
@@ -6456,7 +6501,7 @@ def main() -> int:
                     default="list")
     pf.add_argument("nama", nargs="?", default=None)
     db = sub.add_parser("dashboard", help="dashboard LIVE "
-                        "review/cair/sukses (Ctrl+C berhenti)")
+                        "review/cair/sukses (STOP berhenti)")
     db.add_argument("--once", action="store_true",
                     help="tampil sekali saja, tanpa loop live")
     db.add_argument("--debug", action="store_true",

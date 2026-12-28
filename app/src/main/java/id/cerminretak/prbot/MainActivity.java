@@ -5,7 +5,7 @@ import android.view.*; import android.widget.*;
 import com.chaquo.python.*; import com.chaquo.python.android.AndroidPlatform;
 import java.io.*; import java.nio.charset.StandardCharsets; import java.text.SimpleDateFormat;
 import java.util.*; import org.json.*;
-/** v1.8 redesign dashboard terang ala fintech + background fix.
+/** v1.9 log fix + v1.8 redesign dashboard terang ala fintech + background fix.
  * 4 tab: Dashboard / Mode / Aktivitas / Akun. Semua fitur v1.7 tetap ada. */
 public class MainActivity extends Activity {
  static final int BG=0xFFF6F7FB, INK=0xFF111827, MUT=0xFF64748B,
@@ -678,14 +678,28 @@ public class MainActivity extends Activity {
   return o.isNull(k)?"$-":String.format(Locale.US,"$%.3f",o.optDouble(k));}
 
  String cleanLog(String x){return x.replaceAll("\u001B\\[[0-9;]*m","")
-  .replaceAll("[\\u2500-\\u257F]+"," ").trim();}
- int logKind(String m){String l=m.toLowerCase();
-  if(l.contains("error")||l.contains("gagal")||l.contains("failed")
-   ||l.contains("suspend")||l.contains("block")||l.contains("429")
-   ||l.contains("ditolak"))return 2;
-  if(l.contains("sukses")||l.contains("berhasil")||l.contains("queued")
-   ||l.contains("terverifikasi")||l.contains("paid")
-   ||l.contains(" ok")||l.contains("selesai"))return 1;
+  .replaceAll("[\u2500-\u257F]+"," ")
+  .replaceAll("^\+[-+]+\+?$","")
+  .replace("Ctrl+C berhenti","STOP berhenti")
+  .replaceAll("\(already=(True|False)\)","")
+  .replaceAll("\s+"," ").trim();}
+ int logKind(String m){String l=m.toLowerCase().trim();
+  // v1.9 pola awal baris, bukan substring kata "gagal"
+  if(l.startsWith("auto tugas ke-")||l.startsWith("mode aksi")
+   ||l.startsWith("jeda")||l.startsWith("auto-wd tahan")
+   ||l.startsWith("auto-wd: on")||l.contains("cooldown anti dobel")
+   ||l.startsWith("auto-wd: server masih")
+   ||l.startsWith("auto-wd: wd lokal")
+   ||l.startsWith("auto-wd: proses lain"))return 0;
+  if(l.startsWith("error")||l.startsWith("traceback")
+   ||l.startsWith("stop auto")||l.startsWith("auto-wd diblokir")
+   ||l.startsWith("auto-wd: submit gagal")
+   ||l.contains("tugas gagal")||l.contains("suspend")
+   ||l.contains("cookie ig mati")||l.contains("ditolak"))return 2;
+  if(l.contains("terkirim")||l.contains("terverifikasi")
+   ||l.contains("queued")||l.contains("berhasil")
+   ||l.contains("paid")||l.startsWith("follow @")
+   ||l.startsWith("like terverifikasi"))return 1;
   return 0;}
  void renderLogCards(){if(logCards==null)return;logCards.removeAllViews();
   int ok=0,bad=0,info=0;
@@ -713,10 +727,19 @@ public class MainActivity extends Activity {
    LinearLayout tx=col();tx.setPadding(dp(10),0,0,0);
    tx.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));
    String msg=e[1];
-   tx.addView(tv(msg.length()>90?msg.substring(0,90)+"…":msg,13,INK,true));
+   tx.addView(tv(msg,13,INK,true));
    tx.addView(tv(e[0]+" • "+(k==2?"Gagal":k==1?"Sukses":"Info"),
     11,MUT,false));
-   r.addView(tx);c.addView(r);logCards.addView(c);}
+   r.addView(tx);c.addView(r);
+   final String full=e[0]+" "+msg;
+   c.setOnClickListener(v->new AlertDialog.Builder(this)
+    .setTitle("Detail aktivitas").setMessage(full)
+    .setPositiveButton("Salin",(d,w)->{ClipboardManager cm=
+     (ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+     cm.setPrimaryClip(ClipData.newPlainText("log",full));
+     Toast.makeText(this,"Log disalin",0).show();})
+    .setNegativeButton("Tutup",null).show());
+   logCards.addView(c);}
   if(shown==0){TextView e=tv(logEntries.isEmpty()
     ?"Belum ada aktivitas. Tekan START, hasilnya muncul di sini."
     :"Tidak ada aktivitas di filter ini.",13,MUT,false);
@@ -737,9 +760,12 @@ public class MainActivity extends Activity {
      if(m.matches()){String msg=m.group(2).trim();
       if(msg.length()>2)logEntries.add(new String[]{m.group(1),msg,
        String.valueOf(logKind(msg))});}
+     else if(cc.startsWith("Traceback")||cc.startsWith("File \"")
+      ||cc.matches("^[A-Za-z_.]+(Error|Exception):.*")){
+      logEntries.add(new String[]{"--:--",cc,"2"});}
      else if(!logEntries.isEmpty()&&cc.length()>3){
       String[] last=logEntries.get(logEntries.size()-1);
-      if(last[1].length()<160)last[1]=last[1]+" "+cc;}}
+      last[1]=last[1]+" "+cc;}}
     renderLogCards();}
   }catch(Exception ignored){}}
  void tick(){syncRunning();if(curPanel==2)refreshLogNow();
