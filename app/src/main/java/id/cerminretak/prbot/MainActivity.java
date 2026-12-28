@@ -559,7 +559,7 @@ public class MainActivity extends Activity {
    bg(()->{String cc=py("check_session",getFilesDir().getAbsolutePath());
     h.post(()->{toast(cc);refreshDash(true);refreshProfiles();});});});
   d.addView(tv("Rename / hapus / reset suspend per profil di kartu profil di atas. "
-   +"Versi 3.2: setting berlaku live tugas berikutnya, fitur Termux (1 tugas/loop 5/dry-run/info akun/logout/jeda custom) masuk APK, fetch kosong beralasan cek ulang 60-120 detik, dashboard cache 10 detik, log per halaman. Update install menimpa, config aman.",
+   +"Versi 3.3: config aman — backup .bak tiap save, config rusak/kosong dipulihkan otomatis dari backup, tulis atomik + guard anti-timpa-kosong, logout konfirmasi + .bak-logout, STATUS config jujur. Update install menimpa, config aman.",
    11,MUT,false));
  }
 

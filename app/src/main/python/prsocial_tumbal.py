@@ -1257,26 +1257,37 @@ def spinner(label: str):
 
 
 _config_cache: dict | None = None
+_config_last_status = "belum dicek"
+_CRED_KEYS = ("PR_TOKEN", "PR_COOKIE", "IG_COOKIE", "IG_USERNAME")
 
 
-def load_config() -> dict:
-    """Config lokal hasil `setup`. Nilai tidak pernah dicetak/di-log."""
-    global _config_cache
-    if _config_cache is None:
-        try:
-            data = json.loads(config_file().read_text(encoding="utf-8"))
-            _config_cache = data if isinstance(data, dict) else {}
-        except Exception:
-            _config_cache = {}
-    return _config_cache
+def _config_backup_file() -> Path:
+    return config_file().with_name(config_file().name + ".bak")
 
 
-def save_config_atomic(data: dict) -> None:
-    """Tulis config profil aktif atomik (tmp unik + replace, 600).
-    Dipakai setup/auto-WD/rotasi cookie sesi IG."""
-    global _config_cache
-    config_file().parent.mkdir(parents=True, exist_ok=True)
-    tmp = config_file().with_name(
+def _read_config_path(path: Path):
+    """(data|None, status) status: ok/missing/empty/corrupt.
+    Nilai tidak pernah dicetak/di-log."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None, "missing"
+    except Exception:
+        return None, "corrupt"
+    if not raw.strip():
+        return None, "empty"
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return None, "corrupt"
+    if not isinstance(data, dict) or not data:
+        return None, "empty"
+    return data, "ok"
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(
         f".cfg.{os.getpid()}.{random.randrange(1 << 30)}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -1284,14 +1295,110 @@ def save_config_atomic(data: dict) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f)
             f.write("\n")
-        tmp.replace(config_file())
+            f.flush()
+            os.fsync(f.fileno())
+        tmp.replace(path)
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
     except Exception:
         try:
             tmp.unlink()
         except Exception:
             pass
         raise
+
+
+def load_config() -> dict:
+    """Config lokal hasil `setup`. v3.3: bedakan tidak-ada/kosong/
+    rusak; rusak/kosong/hilang + backup .bak valid = restore
+    otomatis. Nilai tidak pernah dicetak/di-log."""
+    global _config_cache, _config_last_status
+    if _config_cache is None:
+        data, status = _read_config_path(config_file())
+        if status == "ok":
+            _config_cache = data
+            _config_last_status = "ada"
+        else:
+            bak, bak_status = _read_config_path(_config_backup_file())
+            if bak_status == "ok":
+                try:
+                    _atomic_write_json(config_file(), bak)
+                    _config_cache = dict(bak)
+                    _config_last_status = (
+                        f"dipulihkan dari backup .bak "
+                        f"(config {status})")
+                    print("Config lokal "
+                          + ("belum ada" if status == "missing"
+                             else "kosong/rusak")
+                          + " — dipulihkan otomatis dari backup "
+                            ".bak, tidak perlu setup ulang.")
+                except Exception:
+                    _config_cache = dict(bak)
+                    _config_last_status = (
+                        "backup .bak valid, restore file gagal")
+            else:
+                _config_cache = {}
+                _config_last_status = (
+                    "belum ada" if status == "missing"
+                    else f"{status} (backup tidak ada/rusak)")
+    return _config_cache
+
+
+def config_status_line() -> str:
+    load_config()
+    bak_ok = _read_config_path(_config_backup_file())[1] == "ok"
+    if _config_last_status == "ada":
+        return "ADA" + (" (backup .bak ada)" if bak_ok
+                        else " (backup .bak belum ada)")
+    if _config_last_status.startswith("dipulihkan"):
+        return "ADA — " + _config_last_status
+    if _config_last_status == "belum ada":
+        return "belum ada (setup menu 11)"
+    return ("RUSAK/KOSONG — " + _config_last_status
+            + "; setup menu 11, jangan timpa sebelum cek")
+
+
+def save_config_atomic(data: dict) -> None:
+    """Tulis config profil aktif atomik + backup .bak (600).
+    Guard anti-timpa-kosong: save yang menghilangkan kredensial
+    yang ada di config/backup valid ditolak; file rusak tanpa
+    backup tidak ditimpa save tanpa kredensial (masih mungkin
+    diselamatkan manual). Logout eksplisit tidak lewat sini."""
+    global _config_cache, _config_last_status
+    if not isinstance(data, dict):
+        raise ValueError("config harus dict")
+    existing, status = _read_config_path(config_file())
+    reference = existing
+    if status != "ok":
+        bak, bak_status = _read_config_path(_config_backup_file())
+        reference = bak if bak_status == "ok" else None
+    if reference:
+        hilang = [k for k in _CRED_KEYS
+                  if str(reference.get(k) or "").strip()
+                  and not str(data.get(k) or "").strip()]
+        # PR_TOKEN/PR_COOKIE saling menggantikan.
+        if (str(reference.get("PR_TOKEN") or "").strip()
+                or str(reference.get("PR_COOKIE") or "").strip()) and \
+                (str(data.get("PR_TOKEN") or "").strip()
+                 or str(data.get("PR_COOKIE") or "").strip()):
+            hilang = [k for k in hilang
+                      if k not in ("PR_TOKEN", "PR_COOKIE")]
+        if hilang:
+            raise ValueError(
+                "save config ditolak: menghilangkan "
+                + ", ".join(hilang)
+                + " dari config lengkap (guard anti-timpa-kosong)")
+    elif status in ("corrupt", "empty") and not any(
+            str(data.get(k) or "").strip() for k in _CRED_KEYS):
+        raise ValueError(
+            "save config ditolak: config lokal rusak/kosong tanpa "
+            "backup, save tanpa kredensial tidak boleh menimpanya")
+    _atomic_write_json(config_file(), data)
+    _atomic_write_json(_config_backup_file(), data)
     _config_cache = dict(data)
+    _config_last_status = "ada"
 
 
 def _fmt_umur(ts) -> str:
@@ -1353,8 +1460,9 @@ def env(name: str, required: bool = False) -> str:
     if not v:
         v = str(load_config().get(name) or "").strip()
     if required and not v:
-        sys.exit(f"ERROR: {name} belum diisi. Jalankan "
-                 f"`python prsocial_tumbal.py setup` sekali, atau isi "
+        sys.exit(f"ERROR: {name} belum diisi — config lokal "
+                 f"{config_status_line()}. Setup menu 11 / "
+                 f"`python prsocial_tumbal.py setup`, atau isi "
                  f"environment variable {name}.")
     return v
 
@@ -1423,20 +1531,7 @@ def cmd_setup(_args=None) -> int:
         data["IG_COOKIE_SAVED_AT"] = old["IG_COOKIE_SAVED_AT"]
         if old.get("IG_COOKIE_ROTATED_AT"):
             data["IG_COOKIE_ROTATED_AT"] = old["IG_COOKIE_ROTATED_AT"]
-    config_file().parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(config_file(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f)
-            f.write("\n")
-    except Exception:
-        try:
-            os.close(fd)
-        except Exception:
-            pass
-        raise
-    _config_cache = dict(data)
+    save_config_atomic(data)
     if ig_cookie != old_cookie or ig_username != old_user:
         if _clear_suspended():
             print("Tanda suspend profil ini dihapus (akun/cookie "
@@ -1449,14 +1544,36 @@ def cmd_setup(_args=None) -> int:
     return 0
 
 
-def cmd_logout(_args=None) -> int:
-    global _config_cache
-    if config_file().exists():
-        config_file().unlink()
-        _config_cache = {}
-        print(f"Config lokal {config_file().name} dihapus.")
-    else:
+def cmd_logout(_args=None, confirmed: bool = False) -> int:
+    """Logout wajib konfirmasi ketik LOGOUT (APK: dialog konfirmasi
+    lalu confirmed=True). File dipindah jadi .bak-logout, bukan
+    unlink permanen — bisa dipulihkan manual."""
+    global _config_cache, _config_last_status
+    if not config_file().exists():
         print("Tidak ada config lokal.")
+        return 0
+    if not confirmed:
+        try:
+            ans = input("Logout menghapus config profil aktif "
+                        "(dipindah ke .bak-logout). "
+                        "Ketik LOGOUT buat lanjut: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nLogout dibatalkan, config tetap.")
+            return 1
+        if ans != "LOGOUT":
+            print("Logout dibatalkan, config tetap.")
+            return 1
+    dest = config_file().with_name(
+        config_file().name + ".bak-logout")
+    config_file().replace(dest)
+    try:
+        os.chmod(dest, 0o600)
+    except Exception:
+        pass
+    _config_cache = {}
+    _config_last_status = "belum ada"
+    print(f"Config lokal dipindah ke {dest.name} "
+          "(bisa dipulihkan manual, backup .bak tetap ada).")
     return 0
 
 
@@ -1469,6 +1586,7 @@ def switch_profile(name: str) -> str:
     PROFILES_DIR.mkdir(parents=True, exist_ok=True)
     ACTIVE_PROFILE_FILE.write_text(name + "\n", encoding="utf-8")
     _config_cache = None
+    globals()["_config_last_status"] = "belum dicek"
     _LAST_BALANCE = ""
     _LAST_TOTAL_EARNED = None
     _LAST_WD_RESULT = ""
@@ -1528,9 +1646,11 @@ def cmd_profil(args=None) -> int:
 
 def ensure_setup() -> None:
     """Menu/run pertama tanpa config+env: tawarkan setup sekali."""
+    load_config()  # restore .bak otomatis kalau config rusak
     if config_complete() or not sys.stdin.isatty():
         return
-    print("Config belum ada — setup sekali dulu biar langsung run.")
+    print(f"Config lokal: {config_status_line()}. "
+          "Setup sekali dulu (menu 11) biar langsung run.")
     cmd_setup()
 
 
@@ -4059,22 +4179,9 @@ def _wd_config() -> dict:
 
 
 def _save_wd_config(**kw) -> None:
-    global _config_cache
     data = dict(load_config())
     data.update(kw)
-    config_file().parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(config_file(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f)
-            f.write("\n")
-    finally:
-        try:
-            os.close(fd)
-        except Exception:
-            pass
-    _config_cache = data
+    save_config_atomic(data)
 
 
 def _wd_effective_threshold(cfg: dict, method: str) -> float:
@@ -7209,11 +7316,11 @@ def cmd_menu(args) -> int:
         items = _items()
         print()
         banner()
-        cfg = "ada" if config_file().exists() else "belum ada"
+        cfg = config_status_line()
         head = [(f"{'Profil aktif':<16}: {active_profile()}",
                  ("magenta", "bold")),
                 (f"{'Config lokal':<16}: {cfg}",
-                 ("green",) if cfg == "ada" else ("red",))]
+                 ("green",) if cfg.startswith("ADA") else ("red",))]
         for label, var in (("PR token/cookie", "PR_TOKEN"),
                            ("IG cookie", "IG_COOKIE"),
                            ("IG username", "IG_USERNAME")):
@@ -7339,6 +7446,14 @@ def cmd_menu(args) -> int:
                 load_state().get("brutal_awet", True)),
             tanpa_manasin=not bool(load_state().get("manasin", True)),
             live_settings=True)
+        if mode not in ("setup", "logout", "profil", "info-akun",
+                        "tanpa-like", "manasin", "brutal-awet",
+                        "action-mode") and not config_complete() \
+                and not env("PRSOCIAL_API_TOKEN"):
+            print(paint(f"Config lokal {config_status_line()} — "
+                        "setup dulu menu 11, tugas tidak dijalankan.",
+                        "red"))
+            continue
         cookies = bool(env("PR_TOKEN") or env("PR_COOKIE")) and \
             not env("PRSOCIAL_API_TOKEN")
         fn = {"cookies-check": cmd_cookies_check,

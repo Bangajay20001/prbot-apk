@@ -48,12 +48,8 @@ def setup_config(files_dir, ig_cookie, pr_token, ig_username):
     cookie, token = _parse_paste(ig_cookie, pr_token)
     p = bot.config_file()  # v1.3: profil aktif, bukan selalu utama
     p.parent.mkdir(parents=True, exist_ok=True)
-    cfg = {}
-    if p.exists():
-        try:
-            cfg = json.loads(p.read_text())
-        except Exception:
-            cfg = {}
+    bot._config_cache = None
+    cfg = dict(bot.load_config())  # restore .bak kalau rusak
     old_cookie = str(cfg.get("IG_COOKIE") or "")
     old_user = str(cfg.get("IG_USERNAME") or "")
     # v3.1: TikTok dihapus total, kunci lama dibuang dari config.
@@ -64,9 +60,10 @@ def setup_config(files_dir, ig_cookie, pr_token, ig_username):
         cfg["PR_TOKEN"] = token
     if _clean(ig_username):
         cfg["IG_USERNAME"] = _clean(ig_username).lstrip("@")
-    p.write_text(json.dumps(cfg))
-    os.chmod(p, 0o600)
-    bot._config_cache = None  # FIX v1.2: jangan baca cache basi
+    try:
+        bot.save_config_atomic(cfg)  # atomik + .bak + guard
+    except Exception as e:
+        return f"Setup ditolak: {e}"
     # v3.1: cookie/username IG berubah = tanda suspend lama
     # diarsipkan (sama kayak Termux, dulu APK ketinggalan).
     if (cookie and cookie != old_cookie) or \
@@ -1053,7 +1050,7 @@ def dry_run_bridge(files_dir):
 def logout_bridge(files_dir):
     """Menu 12 Termux: hapus config lokal profil aktif."""
     bot = _bind(files_dir); bot._config_cache = None
-    rc, txt = _capture(lambda: bot.cmd_logout())
+    rc, txt = _capture(lambda: bot.cmd_logout(confirmed=True))
     bot._config_cache = None
     return txt
 
