@@ -679,10 +679,10 @@ public class MainActivity extends Activity {
 
  String cleanLog(String x){return x.replaceAll("\u001B\\[[0-9;]*m","")
   .replaceAll("[\u2500-\u257F]+"," ")
-  .replaceAll("^\+[-+]+\+?$","")
+  .replaceAll("^\\+[-+]+\\+?$","")
   .replace("Ctrl+C berhenti","STOP berhenti")
-  .replaceAll("\(already=(True|False)\)","")
-  .replaceAll("\s+"," ").trim();}
+  .replaceAll("\\(already=(True|False)\\)","")
+  .replaceAll("\\s+"," ").trim();}
  int logKind(String m){String l=m.toLowerCase().trim();
   // v1.9 pola awal baris, bukan substring kata "gagal"
   if(l.startsWith("auto tugas ke-")||l.startsWith("mode aksi")
