@@ -301,7 +301,7 @@ def profiles_json(files_dir):
                      "config": bot.config_file(name).exists(),
                      "suspended": susp, "missing": miss,
                      "status": "SUSPEND" if susp else
-                     ("Sehat" if not miss else "Belum setup")})
+                     ("Config lengkap" if not miss else "Belum setup")})
     return json.dumps({"active": aktif, "profiles": rows})
 
 def switch_profile_bridge(files_dir, name):
@@ -430,8 +430,7 @@ def withdraw_info(files_dir):
     ready = bot._wd_ready(bal) if bal is not None else {
         "siap": None, "beku": None, "next_ready_wib": ""}
     det = bot._wd_detail()
-    can = bool(bal is not None and ready["siap"] is not None
-               and ready["siap"] >= thr and not det["blocked"]
+    can = bool(bal is not None and bal >= thr and not det["blocked"]
                and not det["cooldown_until"] and not det["pending"])
     if det["blocked"]:
         reason = "Diblokir: " + det["blocked"]
@@ -441,13 +440,10 @@ def withdraw_info(files_dir):
         reason = f"Cooldown anti dobel, coba lagi {det['cooldown_wib']} WIB"
     elif bal is None:
         reason = "Saldo server belum kebaca"
-    elif ready["siap"] < thr:
-        reason = (f"Siap WD ${ready['siap']:.4f} di bawah ambang "
-                  f"${thr:.2f}; beku ${ready['beku']:.4f}"
-                  + (f", berikutnya cair {ready['next_ready_wib']} WIB"
-                     if ready["next_ready_wib"] else ""))
+    elif bal < thr:
+        reason = f"Saldo total ${bal:.4f} di bawah ambang ${thr:.2f} (estimasi beku ${ready['beku'] or 0:.4f} info saja)"
     else:
-        reason = "Siap withdraw"
+        reason = "Siap withdraw (server yang vonis freeze; estimasi beku info saja)"
     return json.dumps({"method": cfg["method"], "address": masked,
                        "threshold": thr, "balance": bal,
                        "siap": ready["siap"], "beku": ready["beku"],
@@ -476,13 +472,7 @@ def withdraw_now(files_dir):
         if bal < thr:
             return (f"Saldo ${bal:.4f} di bawah ambang WD "
                     f"${thr:.2f}, belum bisa withdraw")
-        ready = bot._wd_ready(bal)
-        if ready["beku"] > 0 and ready["siap"] < thr:
-            return (f"Belum bisa WD: siap ${ready['siap']:.4f} di "
-                    f"bawah ambang ${thr:.2f}, beku "
-                    f"${ready['beku']:.4f} freeze 24-48 jam"
-                    + (f", berikutnya cair {ready['next_ready_wib']} WIB"
-                       if ready["next_ready_wib"] else ""))
+        ready = bot._wd_ready(bal)  # info saja, bukan gerbang (v2.4 samakan Termux)
         # tombol manual = niat eksplisit: aktifkan lalu submit
         # lewat jalur auto-WD yang sama (lock/pending/cooldown aman)
         was = bool(cfg["enabled"])
@@ -606,7 +596,7 @@ def history_json(files_dir, status_filter="semua", query=""):
         out.append(r)
     ls = bot._ledger_stats()
     return json.dumps({
-        "rows": out[:200], "total": len(out),
+        "rows": out, "total": len(out), "truncated": False,
         "sumber": sy.get("sumber") or "server",
         "sinkron": sy.get("sinkron") or "",
         "selisih": sy.get("selisih"), "ledger_total": sy.get("ledger_total"),

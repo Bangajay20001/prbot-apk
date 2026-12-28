@@ -1771,10 +1771,13 @@ def reset_wd_block() -> str:
     had = bool(st.get("wd_blocked") or st.get("wd_cooldown_until")
                or st.get("wd_unknown"))
     st.pop("wd_blocked", None); st.pop("wd_cooldown_until", None)
-    st.pop("wd_unknown", None); save_state(st)
+    st.pop("wd_unknown", None)
+    pend = st.get("wd_pending") if isinstance(st.get("wd_pending"), dict) else None
+    if pend and time.time() - float(pend.get("ts") or 0) > 3600:
+        st.pop("wd_pending", None); had = True
+    save_state(st)
     _wd_record("reset", "blokir/cooldown direset manual dari app")
-    return ("Blokir/cooldown WD direset. Pending (kalau ada) tetap "
-            "ditahan anti dobel." if had else
+    return ("Blokir/cooldown WD direset. Pending lokal >1 jam ikut direset manual; server pending tetap anti dobel saat submit." if had else
             "Tidak ada blokir/cooldown WD aktif.")
 
 
@@ -4155,20 +4158,14 @@ def _maybe_auto_withdraw_locked(pr, balance, cfg, dry_run):
                 balance = fresh
         except Exception:
             pass
-    # v2.3: jangan submit pakai saldo total kalau sebagian beku.
+    # v2.4: freeze estimasi ledger INFO saja, bukan gerbang.
+    # Samakan Termux terbukti bisa: submit saldo total floor sen,
+    # server yang vonis freeze/insufficient.
     _ready = _wd_ready(balance)
-    if not dry_run and _ready["beku"] > 0 and \
-            _ready["siap"] < cfg["threshold"]:
-        msg = (f"siap WD ${_ready['siap']:.4f} di bawah ambang "
-               f"${cfg['threshold']:.2f}, beku ${_ready['beku']:.4f}"
-               + (f", berikutnya cair {_ready['next_ready_wib']} WIB"
-                  if _ready["next_ready_wib"] else ""))
-        log(f"auto-WD tahan dulu: {msg} (freeze 24-48 jam, "
-            f"pengaman bekerja, bukan gagal)")
-        _wd_record("frozen", msg, _ready["next_ready"])
-        return "frozen"
     if _ready["beku"] > 0:
-        balance = _ready["siap"]
+        log(f"auto-WD info freeze estimasi beku ${_ready['beku']:.4f} "
+            f"siap ${_ready['siap']:.4f} (ledger, bukan vonis) — "
+            f"tetap submit saldo total ${balance:.4f}, server vonis")
     candidates = []
     if saved:
         candidates.append((saved["method"], saved["address"],

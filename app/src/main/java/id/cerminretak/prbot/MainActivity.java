@@ -272,7 +272,7 @@ public class MainActivity extends Activity {
   section(d,"Pengaturan bot");
   LinearLayout c=card(d);
   swBrutal=sw();toggleRow(c,"Brutal + Awet",
-   "budget follow 48/jam • like 60/jam",swBrutal);
+   "budget maks follow 48/jam • like 60/jam (ramp akun baru lebih kecil, cap asli di kartu Budget)",swBrutal);
   swTanpaLike=sw();swTanpaLike.setChecked(false);
   toggleRow(c,"Tanpa like","follow saja di mode Mix",swTanpaLike);
   swManasin=sw();toggleRow(c,"Manasin akun",
@@ -515,7 +515,7 @@ public class MainActivity extends Activity {
    bg(()->{String cc=py("check_session",getFilesDir().getAbsolutePath());
     h.post(()->{toast(cc);refreshDash(true);refreshProfiles();});});});
   d.addView(tv("Rename / hapus / reset suspend per profil di kartu profil di atas. "
-   +"Versi 2.0 Minimal UI + worker/pause/CSV/alert. Update install menimpa, config aman.",
+   +"Versi 2.4 audit menyeluruh. Update install menimpa, config aman.",
    11,MUT,false));
  }
 
@@ -751,7 +751,7 @@ public class MainActivity extends Activity {
     r.addView(tx);
     String st=p.optString("status");
     TextView badge=tv((aktif?"AKTIF • ":"")+st.toUpperCase(),11,
-     st.equals("SUSPEND")?AMBER:st.equals("Sehat")?GREEN:MUT,true);
+     st.equals("SUSPEND")?AMBER:st.equals("Config lengkap")?GREEN:MUT,true);
     r.addView(badge);c.addView(r);
     LinearLayout acts=row();
     if(!aktif){Button b=btn("Pindah",BLUE,Color.WHITE);
