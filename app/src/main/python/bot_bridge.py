@@ -687,7 +687,11 @@ def queue_json(files_dir, action_filter="semua", query=""):
                            + row["action"]).lower():
             continue
         out.append(row)
+    _meta = dict(getattr(bot, "_LAST_TASK_META", {}) or {})
     return json.dumps({"tasks": out[:100], "counts": counts or {},
+                       "meta": _meta,
+                       "meta_text": bot._task_meta_text(_meta)
+                       if _meta else "",
                        "total": len(out), "http": status,
                        "error": "" if status == 200 else
                        f"server HTTP {status}"})

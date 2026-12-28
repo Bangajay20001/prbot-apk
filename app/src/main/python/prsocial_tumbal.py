@@ -3684,8 +3684,8 @@ class PrWeb:
         return self.call("GET", "/profile/socials")
 
     def available(self, action: str | None = None, limit: int = 50,
-                  offset: int = 0):
-        q = {"platform": "instagram", "sort": "reward", "limit": limit}
+                  offset: int = 0, platform: str = "instagram"):
+        q = {"platform": platform, "sort": "reward", "limit": limit}
         if action:
             q["action"] = action
         if offset:
@@ -3805,10 +3805,19 @@ WD_METHODS = {
             "coin": "TRX", "network": "TRC20"},
 }
 # Kandidat GET info wallet/metode tersimpan (read-only).
-WD_INFO_PATHS = ("/wallet", "/wallet/methods", "/wallet/payouts",
-                 "/cabinet/wallet", "/payout/methods", "/payouts",
+# v2.7: endpoint TERBUKTI dari flow web dibaca DULU (auth/me,
+# cabinet/dashboard, tasks/my/summary — sama yang dipakai saldo/
+# sync), baru kandidat wallet. Endpoint submit WD belum bisa
+# dipetakan dari sesi web tanpa kredensial di log; kandidat
+# dipertahankan karena Termux terbukti kadang bisa, tapi hasil
+# submit WAJIB dicocokkan ke riwayat server (anti dobel) dan
+# labelnya jujur "belum terverifikasi", bukan klaim sinkron.
+WD_INFO_PATHS = ("/auth/me", "/cabinet/dashboard",
+                 "/tasks/my/summary", "/wallet", "/wallet/methods",
+                 "/wallet/payouts", "/cabinet/wallet",
+                 "/payout/methods", "/payouts",
                  "/withdraw/methods", "/finance/wallet",
-                 "/profile/payout", "/cabinet/dashboard")
+                 "/profile/payout")
 # Kandidat POST submit withdraw. Urutan berhenti di non-404/405.
 WD_POST_PATHS = ("/wallet/withdraw", "/cabinet/wallet/withdraw",
                  "/payouts", "/wallet/payouts", "/withdraw",
@@ -4578,10 +4587,11 @@ def _maybe_auto_withdraw_locked(pr, balance, cfg, dry_run,
         if not isinstance(res, dict):
             res = {"error": str(res)}
         last = f"HTTP {status}, {result_text(res)}"
-        if status in (404, 405) or any(k in last.lower() for k in
+        if status in (404, 405, 501) or any(k in last.lower() for k in
                 ("route not found", "endpoint not found",
                  "unknown endpoint", "no such route",
-                 "method not allowed")):
+                 "method not allowed", "cannot post",
+                 "not found", "no route")):
             continue  # endpoint bukan ini, belum ada yang tersubmit
         # Respons pertama non-404/405 = berhenti, jangan coba lain
         # (request mungkin sudah tercatat; anti dobel-submit).
@@ -5501,6 +5511,85 @@ def _breakdown_text(bd: dict) -> str:
             f"comment {bd.get('comment', 0)}, lain {bd.get('lain', 0)}")
 
 
+_LAST_TASK_META: dict = {}
+
+
+def _server_task_meta(data) -> dict:
+    """v2.7: baca sinyal server apa adanya dari respons
+    tasks/available — jeda/cooldown/retry + hitungan platform
+    lain — biar bot tidak memvonis 'tugas habis' saat web
+    bilang jeda batas per jam / platform lain ramai.
+    Bentuk tidak dikenal = meta kosong, bukan tebakan."""
+    meta: dict = {"jeda_detik": 0, "batas": None, "platform": {}}
+    plats = ("instagram", "tiktok", "youtube", "x", "twitter",
+             "max", "github", "telegram", "surf", "jelajah",
+             "ok", "reddit", "whatsapp")
+
+    def walk(obj, depth=0):
+        if depth > 5:
+            return
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                kl = str(k).lower()
+                if kl in ("retry_after", "retryafter",
+                          "cooldown", "cooldown_seconds",
+                          "wait_seconds", "wait", "jeda",
+                          "jeda_detik", "seconds_left",
+                          "reset_in", "available_in"):
+                    n = _fnum(v)
+                    if n and n > meta["jeda_detik"]:
+                        meta["jeda_detik"] = int(n)
+                elif kl in ("retry_after_min", "cooldown_minutes",
+                            "wait_minutes", "jeda_menit"):
+                    n = _fnum(v)
+                    if n and n * 60 > meta["jeda_detik"]:
+                        meta["jeda_detik"] = int(n * 60)
+                elif kl in ("hourly_limit", "limit_per_hour",
+                            "batas_per_jam", "hour_limit", "cap"):
+                    n = _fnum(v)
+                    if n:
+                        meta["batas"] = int(n)
+                elif kl in ("platformcounts", "platform_counts",
+                            "platforms", "counts_by_platform") \
+                        and isinstance(v, dict):
+                    for pk, pv in v.items():
+                        n = _fnum(pv if not isinstance(pv, dict)
+                                  else (pv.get("available")
+                                        or pv.get("count")
+                                        or pv.get("total")))
+                        if n is not None:
+                            meta["platform"][str(pk)] = int(n)
+                elif kl in plats and _fnum(v) is not None \
+                        and depth <= 2:
+                    meta["platform"].setdefault(kl, int(_fnum(v)))
+                walk(v, depth + 1)
+        elif isinstance(obj, list):
+            for v in obj[:20]:
+                walk(v, depth + 1)
+
+    if isinstance(data, dict):
+        walk(data)
+    return meta
+
+
+def _task_meta_text(meta: dict) -> str:
+    parts = []
+    if meta.get("jeda_detik"):
+        sampai = _fmt_wib(time.time() + meta["jeda_detik"])
+        parts.append(
+            f"Jeda server IG {meta['jeda_detik'] // 60} mnt "
+            f"sampai {sampai} WIB"
+            + (f" (batas {meta['batas']}/jam)"
+               if meta.get("batas") else ""))
+    plat = {k: v for k, v in (meta.get("platform") or {}).items()
+            if k != "instagram" and v}
+    if plat:
+        parts.append("platform lain di web: " + ", ".join(
+            f"{k} {v}" for k, v in sorted(plat.items()))
+            + " (info saja, tidak diambil bot)")
+    return "; ".join(parts)
+
+
 def _fetch_available(pr, action: str | None = None,
                      page: int = 50, max_tasks: int = 200):
     """Fetch tugas tersedia dengan pagination offset + dedupe id.
@@ -5517,6 +5606,10 @@ def _fetch_available(pr, action: str | None = None,
             return status, tasks, counts
         if isinstance(data.get("actionCounts"), dict):
             counts = data["actionCounts"]
+        _m = _server_task_meta(data)
+        if _m["jeda_detik"] or _m["platform"] or _m["batas"]:
+            _LAST_TASK_META.clear()
+            _LAST_TASK_META.update(_m)
         batch = data.get("tasks") or []
         new = 0
         for t in batch:
@@ -5769,6 +5862,13 @@ def _run_one_web_detail(action_want: str,
                 f"like di menu 10. Setting tidak diubah otomatis.")
         else:
             log("tidak ada tugas IG yang bisa diambil saat ini")
+        # v2.7: jeda server dibaca apa adanya, bukan "habis".
+        _meta_txt = _task_meta_text(_LAST_TASK_META)
+        if _meta_txt:
+            log(_meta_txt)
+        _jeda = float(_LAST_TASK_META.get("jeda_detik") or 0)
+        if _jeda > 0:
+            return 2, "no_tasks", 0.0, min(max(_jeda, 60.0), 3600.0)
         # Ada tugas kategori lain = pool hidup, cek lagi lebih
         # cepat; kosong total = tunggu lebih lama.
         return 2, "no_tasks", 0.0, 180.0 if total > 0 else 600.0
@@ -6348,6 +6448,7 @@ def cmd_run_loop(args) -> int:
                 f"pakai mode auto kalau mau lanjut sendiri sesudahnya")
             break
         elif outcome == "no_tasks":
+            _wd_checkpoint(force=True)
             log("loop berhenti: tidak ada tugas tersedia")
             break
         else:
@@ -6585,9 +6686,11 @@ def cmd_auto(args) -> int:
                 gagal_beruntun = 0
                 log(f"{outcome}: cooldown {int(wait)}s, auto lanjut "
                     f"sendiri sesudahnya (jangan paksa manual)")
+                _wd_checkpoint()
                 _sleep_countdown(wait, f"cooldown {outcome}")
             elif outcome == "no_tasks":
                 percobaan -= 1  # bukan percobaan tugas, jangan hitung
+                _wd_checkpoint()  # v2.7: WD dicek saat tunggu tugas
                 tunggu = wait if wait > 0 else 600.0
                 log(f"tugas yang bisa diambil habis, tunggu "
                     f"{int(tunggu // 60)} menit lalu cek lagi")

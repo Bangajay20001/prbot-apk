@@ -525,7 +525,7 @@ public class MainActivity extends Activity {
    bg(()->{String cc=py("check_session",getFilesDir().getAbsolutePath());
     h.post(()->{toast(cc);refreshDash(true);refreshProfiles();});});});
   d.addView(tv("Rename / hapus / reset suspend per profil di kartu profil di atas. "
-   +"Versi 2.6 deteksi paid WD + budget follow 65/jam. Update install menimpa, config aman.",
+   +"Versi 2.7 sinkron server: jeda/platform dibaca apa adanya, WD dicek saat tunggu tugas. Update install menimpa, config aman.",
    11,MUT,false));
  }
 
