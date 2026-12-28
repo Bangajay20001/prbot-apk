@@ -341,6 +341,11 @@ public class MainActivity extends Activity {
   head.addView(copyTop,new LinearLayout.LayoutParams(dp(44),dp(44)));
   copyTop.setOnClickListener(v->copyLog());
   histCount=tv("Memuat riwayat…",12,MUT,true);d.addView(histCount);
+  Button syncNow=btn("↻ SINKRON SEKARANG (server)",PURPLE,Color.WHITE);
+  d.addView(syncNow);
+  syncNow.setOnClickListener(v->{toast("Sinkron server…");lastDash=0;
+   refreshDash(true);bg(()->{py("sync_json",getFilesDir().getAbsolutePath(),true);
+   h.post(()->refreshHistory());});});
   LinearLayout hsr=row();
   histSearch=field("⌕ Cari aktivitas / akun / ID…",false);
   hsr.addView(histSearch,new LinearLayout.LayoutParams(0,-2,1));
@@ -359,7 +364,7 @@ public class MainActivity extends Activity {
   LinearLayout.LayoutParams elp=new LinearLayout.LayoutParams(-1,-2);
   elp.setMargins(0,dp(10),0,dp(10));d.addView(exp,elp);
   exp.setOnClickListener(v->exportCsv());
-  section(d,"Log aktivitas");
+  section(d,"Log aktivitas (log bot di HP ini)");
   LinearLayout sr=row();
   logSearch=field("⌕ Cari tugas / akun…",false);
   sr.addView(logSearch,new LinearLayout.LayoutParams(0,-2,1));
@@ -753,7 +758,7 @@ public class MainActivity extends Activity {
   if(dashBusy||(!force&&now-lastDash<45000))return;
   dashBusy=true;lastDash=now;
   bg(()->{try{JSONObject o=new JSONObject(
-    py("dashboard_json",getFilesDir().getAbsolutePath()));
+    py("dashboard_json",getFilesDir().getAbsolutePath(),force));
    String bal=o.isNull("balance")?"$-"
     :String.format(Locale.US,"$%.3f",o.getDouble("balance"));
    double pct=o.isNull("balance")?0:Math.min(100,
@@ -769,6 +774,9 @@ public class MainActivity extends Activity {
    String detail="Total earned "+money(o,"total_earned")
     +" • gagal "+num(o,"gagal")+" • proses "+num(o,"progress")
     +" • tak dikenal "+num(o,"unknown")
+    +"\nPAID "+num(o,"paid")+"+REVIEW "+num(o,"review")+"+GAGAL "
+    +num(o,"gagal")+"+PROSES "+num(o,"progress")+"+UNKNOWN "
+    +num(o,"unknown")+" = TOTAL "+num(o,"total")
     +"\nSesi IG: "+o.optString("session","-")
     +"\nAuto-WD: "+(o.optBoolean("auto_wd")?"ON":"OFF")
     +" — "+o.optString("wd_status","")
@@ -860,8 +868,8 @@ public class MainActivity extends Activity {
   int ok=0,bad=0,info=0;
   for(String[] e:logEntries){int k=Integer.parseInt(e[2]);
    if(k==1)ok++;else if(k==2)bad++;else info++;}
-  logSummary.setText("✓ "+ok+" sukses   ✕ "+bad+" gagal   • "
-   +info+" info   •   "+logEntries.size()+" aktivitas");
+  logSummary.setText("log bot di HP ini • ✓ "+ok+" sukses   ✕ "+bad
+   +" gagal   • "+info+" info   •   "+logEntries.size()+" baris");
   int shown=0;
   for(int i=logEntries.size()-1;i>=0&&shown<120;i--){
    String[] e=logEntries.get(i);int k=Integer.parseInt(e[2]);
@@ -1049,8 +1057,15 @@ public class MainActivity extends Activity {
     getFilesDir().getAbsolutePath(),f,q));
    JSONArray a=o.optJSONArray("rows");
    h.post(()->{historyCards.removeAllViews();recentCards.removeAllViews();
-    histCount.setText(o.optInt("total",0)+" aktivitas • "
-     +o.optString("sumber","ledger lokal"));
+    histCount.setText(o.optInt("server_total",o.optInt("total",0))
+     +" tugas server • "+o.optString("sumber","server")
+     +" • sinkron "+o.optString("sinkron","")+" WIB"
+     +"\nPAID "+o.optInt("paid",0)+" + REVIEW "+o.optInt("review",0)
+     +" + GAGAL "+o.optInt("gagal",0)+" + PROSES "+o.optInt("progress",0)
+     +" + UNKNOWN "+o.optInt("unknown",0)+" = TOTAL"
+     +"\nvia bot "+o.optInt("via_bot",0)+" • selisih server-ledger "
+     +o.optInt("selisih",0)+" (manual/lama)"
+     +(o.optBoolean("truncated")?" • ⚠ history kepotong 2000":""));
     if(a==null||a.length()==0){
      historyCards.addView(tv("Tidak ada riwayat di filter ini.",
       13,MUT,false));

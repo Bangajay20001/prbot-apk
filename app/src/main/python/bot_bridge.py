@@ -109,7 +109,7 @@ def validate_config(files_dir):
         miss.append("Akun IG profil ini SUSPEND (pindah profil sehat)")
     return json.dumps({"missing": miss})
 
-def dashboard_json(files_dir):
+def dashboard_json(files_dir, force=False):
     bot = _bind(files_dir)
     bot._config_cache = None
     cfg = bot.load_config()
@@ -179,45 +179,25 @@ def dashboard_json(files_dir):
         pass
     if not out["missing"] or (cfg.get("PR_TOKEN") or cfg.get("PR_COOKIE")):
         try:
-            pr = bot.PrWeb()
-            _, me = pr.me()
-            user = me.get("user") or me
-            out["balance"] = float(user.get("balance") or 0)
-            out["pr_username"] = user.get("username") or ""
-            try:
-                _, summ = pr.summary()
-                out["total_earned"] = bot._total_earned(summ)
-                _pend = bot._pending_estimasi(
-                    out.pop("_ledger_reward", 0), out["total_earned"])
-                out["pending_review_usd"] = (
-                    round(_pend, 4) if _pend is not None else None)
-            except Exception:
-                pass
-            out.pop("_ledger_reward", None)
-            stats = bot._today_task_stats(force=True) or {}
-            out["paid"] = stats.get("paid")
-            out["review"] = stats.get("review")
-            out["gagal"] = stats.get("gagal")
-            out["total"] = stats.get("total_all", stats.get("total"))
-            out["hari_ini"] = stats.get("total")
-            out["progress"] = stats.get("progress")
-            out["sumber"] = stats.get("sumber") or "server"
-            import datetime as _dt
-            out["sinkron"] = _dt.datetime.now(
-                _dt.timezone(_dt.timedelta(hours=7))).strftime("%H:%M:%S")
-            if None not in (out["total"], out["paid"]):
-                out["unknown"] = max(0, int(out["total"]) - int(out["paid"])
-                    - int(out["review"] or 0) - int(out["gagal"] or 0)
-                    - int(out["progress"] or 0))
-            out["truncated"] = bool(out["total"] and int(out["total"]) >= 2000)
+            sy=_sync(files_dir,force=bool(force))
+            out["balance"]=sy.get("balance"); out["pr_username"]=sy.get("pr_username") or ""
+            out["total_earned"]=sy.get("total_earned")
+            _pend=bot._pending_estimasi(out.pop("_ledger_reward",0),out["total_earned"])
+            out["pending_review_usd"]=round(_pend,4) if _pend is not None else None
+            out["paid"]=sy.get("paid"); out["review"]=sy.get("review")
+            out["gagal"]=sy.get("gagal"); out["total"]=sy.get("total")
+            out["hari_ini"]=sy.get("hari_ini"); out["progress"]=sy.get("progress")
+            out["unknown"]=sy.get("unknown"); out["sumber"]=sy.get("sumber") or "server"
+            out["sinkron"]=sy.get("sinkron") or ""
+            out["truncated"]=bool(sy.get("truncated"))
+            out["selisih"]=sy.get("selisih"); out["ledger_total"]=sy.get("ledger_total")
+            out["via_bot"]=sy.get("via_bot")
+            if sy.get("error"): out["error"]="server gagal, tampil cache sinkron terakhir"
             if out["paid"] is not None and out["gagal"] is not None:
-                _d = int(out["paid"]) + int(out["gagal"])
-                if _d:
-                    out["sukses_pct"] = round(100 * int(out["paid"]) / _d)
-        except SystemExit as e:
-            out["error"] = str(e)
+                _d=int(out["paid"])+int(out["gagal"])
+                if _d: out["sukses_pct"]=round(100*int(out["paid"])/_d)
         except Exception as e:
-            out["error"] = f"cek server gagal: {type(e).__name__}"
+            out["error"]=f"cek server gagal: {type(e).__name__}"
     out.pop("_ledger_reward", None)
     return json.dumps(out)
 
@@ -556,15 +536,15 @@ def _history_row(e):
 
 def history_json(files_dir, status_filter="semua", query=""):
     bot = _bind(files_dir); bot._config_cache = None
-    rows = [_history_row(e) for e in _ledger_rows(bot)]
-    rows.reverse()  # terbaru di atas
+    sy = _sync(files_dir, force=False)
+    rows = list(sy.get("rows") or [])  # server, terbaru di atas
     f = str(status_filter or "semua").lower()
     q = str(query or "").lower()
     out = []
     for r in rows:
         if f == "berhasil" and r["status"] != "Berhasil":
             continue
-        if f == "pending" and not r["status"].startswith("Pending"):
+        if f == "pending" and r["status"] not in ("Pending review", "Proses"):
             continue
         if f == "gagal" and r["status"] != "Gagal":
             continue
@@ -576,7 +556,13 @@ def history_json(files_dir, status_filter="semua", query=""):
     ls = bot._ledger_stats()
     return json.dumps({
         "rows": out[:200], "total": len(out),
-        "sumber": "ledger lokal bot (catatan sendiri)",
+        "sumber": sy.get("sumber") or "server",
+        "sinkron": sy.get("sinkron") or "",
+        "selisih": sy.get("selisih"), "ledger_total": sy.get("ledger_total"),
+        "via_bot": sy.get("via_bot"), "server_total": sy.get("total"),
+        "paid": sy.get("paid"), "review": sy.get("review"),
+        "gagal": sy.get("gagal"), "progress": sy.get("progress"),
+        "unknown": sy.get("unknown"), "truncated": sy.get("truncated"),
         "total_ditarik": round(ls.get("total_ditarik") or 0, 4),
         "jumlah_wd": int(ls.get("jumlah_wd") or 0)})
 
@@ -763,3 +749,115 @@ def worker_json(files_dir, running=False, notif=True, battery=True):
         "sukses_total": ls.get("sukses", 0),
         "gagal_total": ls.get("gagal", 0),
         "components": comps})
+
+# ---------- v2.1 SyncEngine: satu sumber Dashboard+Riwayat+Saldo ----------
+def _wib_now():
+    import datetime as _dt
+    return _dt.datetime.now(_dt.timezone(_dt.timedelta(hours=7)))
+
+def _deep_get(item, keys):
+    nodes=[item]+[item[k] for k in ("task","assignment","meta","detail","order","target") if isinstance(item.get(k),dict)]
+    for n in nodes:
+        for k in keys:
+            v=n.get(k)
+            if v not in (None,""): return v
+    return None
+
+def _server_row(bot,item,ledger_ids):
+    tid=_deep_get(item,("id","task_id","order_id","assignment_id"))
+    st=bot._task_status_text(item)
+    if st in bot._PAID_STATUS: status="Berhasil"
+    elif st in bot._REVIEW_STATUS: status="Pending review"
+    elif st in bot._GAGAL_STATUS: status="Gagal"
+    elif st in ("in_progress","active","started","ongoing","sedang_dikerjakan"): status="Proses"
+    else: status="Unknown"
+    act=str(_deep_get(item,("action","type","task_type","kind")) or "").lower()
+    act="follow" if "follow" in act else "like" if "like" in act else (act or "tugas")
+    user=str(_deep_get(item,("username","target_username","target","account")) or "")
+    if isinstance(user,dict): user=str(user.get("username") or "")
+    rew=_deep_get(item,("reward","amount","price","earned","payout"))
+    try: rew=float(rew or 0)
+    except Exception: rew=0.0
+    waktu=str(_deep_get(item,("created_at","updated_at","completed_at","checked_at","submitted_at","date","ts","timestamp")) or "")
+    via="via bot" if str(tid) in ledger_ids else "manual/lama"
+    label={"Berhasil":"berhasil (paid)","Pending review":"menunggu review","Gagal":"gagal","Proses":"sedang proses","Unknown":f"status tak dikenal ({st or '?'})"}[status]
+    return {"aktivitas":f"Tugas {tid} {label}"+(f" @{user.lstrip('@')}" if user else "")+f" • {via}",
+            "jenis":act,"waktu":waktu,"status":status,"reward":rew,
+            "task_id":tid,"username":user,"event":st,"via":via}
+
+def _sync(files_dir,force=False):
+    """Satu fetch server dipakai semua tab. Cache 45dtk/profile,
+    force bypass. Server gagal -> cache berlabel, lalu ledger."""
+    import time as _time
+    bot=_bind(files_dir); bot._config_cache=None
+    profile=bot.active_profile()
+    cache_p=Path(files_dir)/f"sync_cache_{profile}.json"
+    if not force:
+        try:
+            c=json.loads(cache_p.read_text())
+            if _time.time()-float(c.get("_ts") or 0)<45: return c
+        except Exception: pass
+    cfg=bot.load_config()
+    ledger_ids=set(); ledger_rows=_ledger_rows(bot,limit=5000)
+    for e in ledger_rows:
+        tid=e.get("task_id") or e.get("order_id")
+        if tid is not None: ledger_ids.add(str(tid))
+    if cfg.get("PR_TOKEN") or cfg.get("PR_COOKIE"):
+        try:
+            pr=bot.PrWeb(); _,me=pr.me(); user=me.get("user") or me
+            total_earned=None
+            try:
+                _,summ=pr.summary(timeout=8); total_earned=bot._total_earned(summ)
+            except Exception: pass
+            _,hist=pr.history(limit=2000,timeout=15)
+            items=bot._extract_history_items(hist)
+            rows=[]; seen=set()
+            for it in items:
+                tid=_deep_get(it,("id","task_id","order_id","assignment_id"))
+                if tid is not None:
+                    if str(tid) in seen: continue
+                    seen.add(str(tid))
+                rows.append(_server_row(bot,it,ledger_ids))
+            counts={"paid":0,"review":0,"gagal":0,"progress":0,"unknown":0}
+            for r in rows:
+                counts[{"Berhasil":"paid","Pending review":"review","Gagal":"gagal","Proses":"progress"}.get(r["status"],"unknown")]+=1
+            today=_wib_now().date(); hari=0
+            for it in items:
+                try:
+                    if bot._task_local_date(it)==today: hari+=1
+                except Exception: pass
+            out={"sumber":"server","sinkron":_wib_now().strftime("%H:%M:%S"),
+                 "balance":float(user.get("balance") or 0),
+                 "pr_username":user.get("username") or "",
+                 "total_earned":total_earned,"rows":rows,
+                 "total":len(rows),"hari_ini":hari,
+                 "truncated":len(items)>=2000,
+                 "ledger_total":len(ledger_ids),
+                 "selisih":len(rows)-len(ledger_ids),
+                 "via_bot":sum(1 for r in rows if r["via"]=="via bot"),
+                 "_ts":_time.time(),"profile":profile,**counts}
+            assert counts["paid"]+counts["review"]+counts["gagal"]+counts["progress"]+counts["unknown"]==out["total"]
+            try: cache_p.write_text(json.dumps(out))
+            except Exception: pass
+            return out
+        except Exception as e:
+            try:
+                c=json.loads(cache_p.read_text())
+                c["sumber"]="cache — server gagal"; c["error"]=type(e).__name__
+                return c
+            except Exception: pass
+    # fallback ledger berlabel jujur
+    rows=[_history_row(e) for e in ledger_rows]; rows.reverse()
+    counts={"paid":0,"review":0,"gagal":0,"progress":0,"unknown":0}
+    for r in rows:
+        counts[{"Berhasil":"paid","Pending review":"review","Gagal":"gagal"}.get(r["status"],"unknown")]+=1
+        r["via"]="via bot"
+    return {"sumber":"ledger lokal (estimasi)","sinkron":_wib_now().strftime("%H:%M:%S"),
+            "balance":None,"pr_username":"","total_earned":None,"rows":rows,
+            "total":len(rows),"hari_ini":None,"truncated":False,
+            "ledger_total":len(ledger_ids),"selisih":0,"via_bot":len(rows),
+            "_ts":_time.time(),"profile":profile,**counts}
+
+def sync_json(files_dir,force=True):
+    s=_sync(files_dir,force=bool(force))
+    return json.dumps({k:v for k,v in s.items() if k!="rows"})
