@@ -2237,6 +2237,64 @@ def _set_cookies(headers) -> list:
         return [v] if v else []
 
 
+def _html_diag(raw: str, final_url: str = "",
+               content_type: str = "", redirects=None) -> dict:
+    """v3.7 diagnostik respons non-JSON TANPA HTML mentah/nilai
+    rahasia: path final (tanpa query), content-type, panjang,
+    marker ada/tidak, rantai redirect (status + path tujuan)."""
+    low = str(raw or "").lower()
+    path = urllib.parse.urlparse(final_url or "").path or "/"
+    markers = []
+    if "loginform" in low or "/accounts/login" in low \
+            or "/accounts/login" in path:
+        markers.append("loginForm")
+    if "challenge_required" in low or "checkpoint_required" in low \
+            or "/challenge/" in path or "/checkpoint/" in path:
+        markers.append("challenge")
+    if "feedback_required" in low \
+            or "please wait a few minutes" in low:
+        markers.append("feedback")
+    if _is_ig_suspend_text(low) or "/accounts/disabled" in path:
+        markers.append("suspend")
+    if any(k in low for k in ('id="root"', "id='root'",
+                              "react-root", 'id="mount',
+                              "polaris")):
+        markers.append("shell")
+    if "dtsg" in low:
+        markers.append("dtsg")
+    return {"path": path,
+            "content_type": str(content_type or "").split(";")[0],
+            "len": len(raw or ""), "markers": markers,
+            "redirects": list(redirects or [])}
+
+
+def _diag_text(diag) -> str:
+    d = diag if isinstance(diag, dict) else {}
+    red = ",".join(f"{r.get('status')}->{r.get('path')}"
+                   for r in d.get("redirects") or []) or "-"
+    return (f"diag HTML: path={d.get('path') or '/'}, "
+            f"ct={d.get('content_type') or '-'}, "
+            f"len={d.get('len', 0)}, "
+            f"marker=[{','.join(d.get('markers') or []) or '-'}], "
+            f"redirect=[{red}]")
+
+
+class _RecordingRedirectHandler(
+        urllib.request.HTTPRedirectHandler):
+    """v3.7: redirect dicatat (status + path tujuan, tanpa query),
+    tidak ditelan diam-diam oleh urlopen."""
+
+    def __init__(self):
+        self.redirects = []
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self.redirects.append({
+            "status": int(code),
+            "path": urllib.parse.urlparse(newurl or "").path or "/"})
+        return super().redirect_request(req, fp, code, msg,
+                                        headers, newurl)
+
+
 def http_json(method: str, url: str, headers: dict | None = None,
               body: dict | None = None, timeout: int = 30,
               cookie_sink=None) -> tuple[int, dict]:
@@ -2252,17 +2310,25 @@ def http_json(method: str, url: str, headers: dict | None = None,
             data = json.dumps(body).encode()
             hdrs["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    handler = _RecordingRedirectHandler()
+    opener = urllib.request.build_opener(handler)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with opener.open(req, timeout=timeout) as r:
             if cookie_sink:
                 cookie_sink(_set_cookies(r.headers))
             raw = r.read().decode("utf-8", "replace")
-            return r.status, _parse(raw)
+            return r.status, _parse(raw, _html_diag(
+                raw, r.geturl(),
+                r.headers.get("Content-Type") or "",
+                handler.redirects))
     except urllib.error.HTTPError as e:
         if cookie_sink:
             cookie_sink(_set_cookies(e.headers))
         raw = e.read().decode("utf-8", "replace")
-        out = _parse(raw)
+        out = _parse(raw, _html_diag(
+            raw, e.geturl() if hasattr(e, "geturl") else url,
+            e.headers.get("Content-Type") or "" if e.headers else "",
+            handler.redirects))
         ra = e.headers.get("Retry-After") if e.headers else None
         if ra and "retry_after" not in out:
             try:
@@ -2296,12 +2362,15 @@ def http_raw(url: str, headers: dict | None = None,
         return 0, "", url, f"network: {e.reason}"
 
 
-def _parse(raw: str) -> dict:
+def _parse(raw: str, diag: dict | None = None) -> dict:
     try:
         v = json.loads(raw)
         return v if isinstance(v, dict) else {"data": v}
     except Exception:
-        return {"error": "bad_json_response", "raw": raw[:300]}
+        # v3.7: HTML mentah TIDAK disimpan (bisa memuat token);
+        # cukup diagnostik aman _html_diag.
+        return {"error": "bad_json_response",
+                "diag": diag or _html_diag(raw)}
 
 
 class PrSocial:
@@ -2396,6 +2465,12 @@ class IGEndpointError(Exception):
     """Endpoint balas HTML/error tak dikenal: bukan vonis spam."""
 
 
+class IGEndpointHtml(IGEndpointError):
+    """v3.7: endpoint balas HTML shell/unknown (bukan JSON).
+    Outcome endpoint_html: blacklist + rem streak, bukan gagal
+    tugas biasa, bukan vonis cookie mati."""
+
+
 class IGLookupRateLimit(IGEndpointError):
     """429 saat LOOKUP (user_id/profil/media info), bukan saat POST
     aksi. Bukan block akun: jangan cooldown 1 jam, coba jalur lain
@@ -2442,6 +2517,11 @@ class IGWeb:
         self._token_missing_until = 0.0
         self._last_final_url = ""
         self._last_page_status = 0
+        # v3.7: hitung POST GraphQL berbalas JSON sukses (streak
+        # token/endpoint hanya direset sesudah ini naik) + sidik
+        # token terakhir (hash, bukan nilai) buat cek retry segar.
+        self._graphql_json_ok = 0
+        self._last_token_fingerprint = ""
 
     @property
     def full_cookie(self) -> str:
@@ -2571,6 +2651,36 @@ class IGWeb:
                   lookup: bool = False) -> None:
         blob = json.dumps(data).lower().replace(" ", "")
         msg = str(data.get("error") or data.get("message") or "")
+        if data.get("error") == "bad_json_response":
+            # v3.7 klasifikasi HTML dibedakan dari marker diag,
+            # bukan satu pesan generik. HTML mentah/nilai rahasia
+            # tidak pernah masuk pesan ini.
+            diag = data.get("diag") or {}
+            markers = set(diag.get("markers") or [])
+            dtxt = _diag_text(diag)
+            if "suspend" in markers:
+                raise IGSuspended(
+                    f"IG akun suspend/disabled (HTML) "
+                    f"status={status} di {path}; {dtxt}")
+            if "loginForm" in markers:
+                raise IGSessionDead(
+                    f"cookie IG mati/login HTML status={status} "
+                    f"di {path}; {dtxt} - ambil cookie baru lalu "
+                    f"menu Setup")
+            if "challenge" in markers:
+                raise IGChallenge(
+                    f"IG challenge/checkpoint HTML status={status} "
+                    f"di {path}; {dtxt} - buka aplikasi IG, "
+                    f"selesaikan verifikasi manual")
+            if "feedback" in markers:
+                raise IGBlocked(
+                    f"IG spam/feedback HTML status={status} "
+                    f"di {path}; {dtxt}")
+            raise IGEndpointHtml(
+                f"endpoint_html {path} balas HTML bukan JSON "
+                f"(status={status}); {dtxt}; sesi belum tentu "
+                f"mati, jangan setup ulang cookie sebelum "
+                f"diagnostik ini dibaca")
         if _is_ig_suspend_text(blob) or _is_ig_suspend_text(msg):
             raise IGSuspended(f"IG akun suspend/disabled "
                               f"status={status} {msg}")
@@ -2599,11 +2709,6 @@ class IGWeb:
             raise IGSessionDead(
                 f"cookie IG mati/login_required status={status} - "
                 f"ambil cookie baru lalu menu Setup")
-        if data.get("error") == "bad_json_response":
-            raise IGEndpointError(
-                f"endpoint {path} balas HTML bukan JSON "
-                f"(status={status}); sesi belum tentu mati, "
-                f"cek lewat menu 1")
         if status == 403:
             raise IGBlocked(f"IG 403 di {path}: {msg} "
                             f"(cooldown, bukan vonis cookie mati)")
@@ -3194,14 +3299,70 @@ class IGWeb:
                 page_html or home, target))
         return tok
 
+    def _token_presence(self, tok: dict) -> dict:
+        """v3.7 presence saja (ada/kosong), TANPA nilai token."""
+        return {
+            "dtsg": bool((tok or {}).get("dtsg")),
+            "lsd": bool((tok or {}).get("lsd")),
+            "av": bool(self.jar.get("ds_user_id")
+                       or _cookie_value(self.full_cookie,
+                                        "ds_user_id")),
+            "csrftoken": bool(self.jar.get("csrftoken")
+                              or self.csrftoken),
+            "rollout": bool((tok or {}).get("rollout")),
+            "hsi": bool((tok or {}).get("hsi")),
+        }
+
+    @staticmethod
+    def _presence_text(presence: dict) -> str:
+        return ",".join(f"{k}={'ada' if v else 'KOSONG'}"
+                        for k, v in presence.items())
+
+    def _gate_tokens(self, page_html: str = "",
+                     target: str = "") -> tuple:
+        """v3.7 gate kelengkapan SEBELUM start: dtsg+lsd+av+
+        csrftoken wajib ada. Return (ok, missing, presence).
+        rollout/hsi kosong = peringatan diagnostik saja."""
+        tok = self._tokens_for(page_html or "", target)
+        if not (self.jar.get("csrftoken") or self.csrftoken):
+            self._ensure_csrf()
+            merged = dict(self._token_cache)
+            for k, v in tok.items():
+                if v:
+                    merged[k] = v
+            tok = merged
+        presence = self._token_presence(tok)
+        missing = [k for k in ("dtsg", "lsd", "av", "csrftoken")
+                   if not presence[k]]
+        if not missing and not (presence["rollout"]
+                                and presence["hsi"]):
+            log("peringatan diagnostik token: rollout/hsi "
+                "tidak lengkap, presence="
+                + self._presence_text(presence))
+        return (not missing), missing, presence
+
     def _graphql(self, doc_id: str, friendly: str, variables: dict,
                  referer: str, page_html: str) -> dict:
         tok = self._tokens_for(page_html)
-        if not tok["dtsg"]:
+        if not (self.jar.get("csrftoken") or self.csrftoken):
+            self._ensure_csrf()
+            merged = dict(self._token_cache)
+            for k, v in tok.items():
+                if v:
+                    merged[k] = v
+            tok = merged
+        presence = self._token_presence(tok)
+        missing = [k for k in ("dtsg", "lsd", "av", "csrftoken")
+                   if not presence[k]]
+        if missing:
             raise IGEndpointError(
-                "token dtsg tidak ketemu di halaman "
-                "(POST belum terkirim); "
+                "token dtsg tidak lengkap: "
+                + ",".join(missing)
+                + " kosong (POST belum terkirim); presence="
+                + self._presence_text(presence) + "; "
                 + self._page_diag(page_html))
+        self._last_token_fingerprint = hashlib.sha256(
+            tok["dtsg"].encode()).hexdigest()[:12]
         jazoest = "2" + str(sum(ord(c) for c in tok["dtsg"]))
         form = {
             "av": _cookie_value(self.full_cookie, "ds_user_id"),
@@ -3237,10 +3398,11 @@ class IGWeb:
             cookie_sink=self._absorb_set_cookies)
         try:
             self._classify(status, data, "/api/graphql")
-        except Exception as e:
-            if any(k in str(e).lower() for k in
-                   ("dtsg", "token", "csrf")):
-                self._forget_tokens()  # token ditolak, jangan cache
+        except Exception:
+            # v3.7: cache token dibuang pada SEMUA kegagalan
+            # GraphQL (HTML/token/csrf/block), retry tidak boleh
+            # memakai cache basi yang sama.
+            self._forget_tokens()
             raise
         if data.get("errors"):
             msgs = []
@@ -3254,12 +3416,13 @@ class IGWeb:
                 else:
                     msgs.append(str(err)[:160])
             if any(k in "; ".join(msgs).lower() for k in
-                   ("dtsg", "token", "csrf")):
+                   ("dtsg", "token", "csrf", "html")):
                 self._forget_tokens()
             raise IGEndpointError(
                 f"GraphQL {friendly} HTTP {status}: "
                 + "; ".join(msgs))
         self._remember_tokens(tok)
+        self._graphql_json_ok += 1
         return data
 
     def follow(self, uid: str, username: str = "",
@@ -3280,13 +3443,22 @@ class IGWeb:
                 self.FOLLOW_DOC_ID, self.FOLLOW_FRIENDLY,
                 variables, referer, raw)
         except IGEndpointError:
-            # Token halaman (dtsg/lsd) bisa basi kalau HTML dari
-            # cache/antrean lama: ambil halaman segar, retry SEKALI.
+            # v3.7: retry SEKALI hanya dengan token halaman segar
+            # yang BEDA sidik dari token yang barusan gagal (cache
+            # sudah dibuang _graphql). Token sama = gagal
+            # deterministik, jangan bakar POST kedua.
             # Block/challenge/cookie mati tidak masuk sini (kelas
             # exception lain) dan tetap STOP total.
             if not username:
                 raise
             raw = self.open_page(referer)
+            fresh = self._page_tokens(raw)
+            fresh_fp = hashlib.sha256(
+                fresh["dtsg"].encode()).hexdigest()[:12] \
+                if fresh.get("dtsg") else ""
+            if not fresh_fp or \
+                    fresh_fp == self._last_token_fingerprint:
+                raise
             data = self._graphql(
                 self.FOLLOW_DOC_ID, self.FOLLOW_FRIENDLY,
                 variables, referer, raw)
@@ -3683,9 +3855,15 @@ class IGWeb:
                                   f"tanpa has_liked")
                     answered = True
                     break
-                except (IGBlocked, IGChallenge, IGSessionDead):
+                except (IGBlocked, IGChallenge, IGSessionDead,
+                        IGEndpointHtml):
+                    # v3.7: HTML di varian pertama = berhenti,
+                    # jangan tembak 6 varian + 3 REST ke endpoint
+                    # yang sedang membalas HTML.
                     raise
                 except IGEndpointError as e:
+                    if "token dtsg" in str(e).lower():
+                        raise
                     errors.append(f"graphql {label}: {e}")
             if answered:
                 break
@@ -3706,7 +3884,7 @@ class IGWeb:
                     return {"status": "ok", "via": path}
                 errors.append(f"rest {path} HTTP {status}: "
                               f"{result_text(data)}")
-            except (IGChallenge, IGSessionDead):
+            except (IGChallenge, IGSessionDead, IGEndpointHtml):
                 raise
             except IGBlocked as e:
                 if "feedback" in str(e) or "spam" in str(e):
@@ -3966,6 +4144,7 @@ def cmd_run_one(args) -> int:
 
     ig = IGWeb(username, env("IG_SESSIONID", required=True),
                env("IG_CSRFTOKEN"))
+    _gql_ok_before = getattr(ig, "_graphql_json_ok", 0)
     try:
         already = False
         if action == "follow":
@@ -4039,6 +4218,8 @@ def cmd_run_one(args) -> int:
 
     # Follow/like berhasil = bukti sesi hidup, reset tidak-tahu.
     _ig_health_mark_alive(ig.username)
+    if getattr(ig, "_graphql_json_ok", 0) > _gql_ok_before:
+        _clear_token_missing(st)
     st["last_action_at"] = time.time()
     save_state(st)
     _, res = pr.check(order_id, username)
@@ -5609,23 +5790,27 @@ def _token_blacklisted(st: dict, task_id, target: str = "") -> bool:
 
 
 def _blacklist_token_task(st: dict, task_id,
-                          target: str = "") -> None:
+                          target: str = "",
+                          reason: str = "token_missing") -> None:
     bl = dict(st.get("token_blacklist") or {})
     now = time.time()
     bl = {k: v for k, v in bl.items() if float(v or 0) > now}
     bl[_token_blacklist_key(task_id, target)] = now + 45 * 60
     st["token_blacklist"] = bl
+    st["token_blacklist_reason"] = reason
     save_state(st)
 
 
-def _record_token_missing(st: dict) -> float:
-    """Rem error identik: streak token_missing. Return wait detik
-    (5 menit, streak >=3 = 30 menit + log jujur)."""
+def _record_token_missing(st: dict,
+                          kind: str = "token dtsg hilang") -> float:
+    """Rem error identik: streak token_missing/endpoint_html
+    (satu rem bersama). Return wait detik (5 menit, streak >=3
+    = 30 menit + log jujur)."""
     n = int(st.get("token_missing_streak") or 0) + 1
     st["token_missing_streak"] = n
     save_state(st)
     if n >= 3:
-        log(f"token dtsg hilang {n}x beruntun: cooldown 30 menit, "
+        log(f"{kind} {n}x beruntun: cooldown 30 menit, "
             f"cek IP/VPN stabil + challenge di aplikasi IG; "
             f"bukan cookie mati, jangan setup ulang cookie")
         return 1800.0
@@ -6574,14 +6759,18 @@ def _run_one_ig_detail(action_want: str,
                      st, t.get("id"),
                      target_username_safe(_task_url(t) or ""))]
     if _bl_before and not cand_list:
-        wait = _record_token_missing(st)
-        log("semua kandidat lagi blacklist token dtsg "
+        _reason = str(st.get("token_blacklist_reason")
+                      or "token_missing")
+        wait = _record_token_missing(
+            st, "endpoint HTML GraphQL"
+            if _reason == "endpoint_html" else "token dtsg hilang")
+        log("semua kandidat lagi blacklist token/endpoint "
             "(kegagalan deterministik barusan), slot tidak "
             "terbakar, tidak dihitung gagal tugas")
-        return 2, "token_missing", 0.0, wait
+        return 2, _reason, 0.0, wait
     if len(cand_list) < _bl_before:
         log(f"{_bl_before - len(cand_list)} kandidat di-skip "
-            f"blacklist token dtsg sementara")
+            f"blacklist token/endpoint sementara")
     lookup_failures = 0
     token_failures = 0
     invalid_failures = 0
@@ -6667,19 +6856,24 @@ def _run_one_ig_detail(action_want: str,
                 ig.profile_following(_gate_target, pre_html) is True
                 or ig.profile_outgoing(_gate_target, pre_html)
                 is True))
-        if not _already_pre and not ig._tokens_for(
-                pre_html or "", _gate_target or "")["dtsg"]:
+        _gate_ok, _gate_missing, _gate_presence = (True, [], {}) \
+            if _already_pre else ig._gate_tokens(
+                pre_html or "", _gate_target or "")
+        if not _already_pre and not _gate_ok:
             token_failures += 1
             _blacklist_token_task(st, task_id, _gate_target or "")
-            log(f"token dtsg tidak ada buat tugas {task_id} "
-                f"@{_gate_target or '?'} (halaman+cache+homepage "
-                f"kosong), skip TANPA start, blacklist 45 menit, "
+            log(f"token tidak lengkap buat tugas {task_id} "
+                f"@{_gate_target or '?'}: "
+                f"{','.join(_gate_missing)} kosong, presence="
+                f"{ig._presence_text(_gate_presence)}, skip "
+                f"TANPA start, blacklist 45 menit, "
                 f"coba kandidat berikutnya")
             ledger({"event": "web_token_missing",
                     "task_id": task_id, "action": action,
                     "target": _gate_target, "pre_start": True})
             continue
-        _clear_token_missing(st)
+        # v3.7: streak TIDAK direset di sini (dtsg ada != POST
+        # diterima); reset hanya sesudah GraphQL JSON sukses.
         log(f"ambil tugas id={task_id} action={action} "
             f"reward=${_reward(task)}")
         status, started = pr.start(task_id)
@@ -6891,6 +7085,18 @@ def _run_one_ig_detail(action_want: str,
                 "action": action, "detail": str(e)})
         if isinstance(e, KeyboardInterrupt):
             raise
+        if isinstance(e, IGEndpointHtml) or \
+                "endpoint_html" in str(e).lower():
+            # v3.7 anti-loop: blacklist tugas+target 45 menit,
+            # outcome endpoint_html masuk rem streak yang sama,
+            # tidak dihitung gagal tugas biasa. Tugas yang sama
+            # tidak dipilih lagi putaran berikut.
+            _blacklist_token_task(
+                st, task_id, target_username_safe(url or ""),
+                reason="endpoint_html")
+            return 2, "endpoint_html", 0.0, \
+                _record_token_missing(
+                    st, "endpoint HTML GraphQL")
         if "token dtsg" in str(e).lower():
             # POST belum terkirim: blacklist tugas ini, outcome
             # token_missing, tidak dihitung gagal tugas.
@@ -7239,6 +7445,13 @@ def cmd_run_loop(args) -> int:
                 "cancel manual di my tasks dulu (bukan gagal "
                 "tugas, tidak ada yang dibatalkan bot)")
             break
+        elif outcome == "endpoint_html":
+            log("STOP loop: endpoint GraphQL balas HTML "
+                "(diagnostik marker di log atas, bukan gagal "
+                "tugas biasa, bukan vonis cookie mati); cek "
+                "IP/VPN stabil + challenge IG, tes 1 tugas "
+                "menu 3 sesudahnya")
+            break
         elif outcome == "token_missing":
             log("STOP loop: token dtsg tidak ketemu "
                 "(halaman+cache+homepage kosong, POST belum "
@@ -7522,6 +7735,18 @@ def cmd_auto(args) -> int:
                 _wd_checkpoint()
                 _sleep_countdown(tunggu, "tunggu cancel manual "
                                  "tugas aktif")
+            elif outcome == "endpoint_html":
+                # Bukan gagal tugas biasa: POST dibalas HTML,
+                # tugas ter-blacklist 45 menit. Cooldown jujur
+                # (rem streak), bukan loop tugas yang sama.
+                percobaan -= 1
+                gagal_beruntun = 0
+                tunggu = wait if wait > 0 else 300.0
+                log(f"endpoint GraphQL balas HTML, cooldown "
+                    f"{int(tunggu)} detik lalu cek lagi "
+                    f"(tidak dihitung gagal, bukan cookie mati)")
+                _wd_checkpoint()
+                _sleep_countdown(tunggu, "cooldown endpoint HTML")
             elif outcome == "token_missing":
                 # Bukan gagal tugas: POST belum terkirim, slot
                 # gate tidak terbakar. Cooldown jujur (rem error
