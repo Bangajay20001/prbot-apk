@@ -75,7 +75,13 @@ public class BotService extends Service {
     "Worker RESUME — grind lanjut di background"));
    return START_STICKY;}
   if("STOP".equals(action)){
-   prefs().edit().putBoolean("desired",false).apply();
+   // v4.0 commit() bukan apply(): STOP harus persisten sebelum
+   // proses bisa dibunuh OEM. stopGen menandai generasi run
+   // yang dibatalkan, termasuk yang thread-nya belum masuk.
+   SharedPreferences sp=prefs();
+   sp.edit().putBoolean("desired",false)
+    .putLong("stopGen",sp.getLong("stopGen",0)+1)
+    .putLong("stopAtGen",sp.getLong("startGen",0)).commit();
    cancelRestart();
    try{new FileWriter(new File(getFilesDir(),"stop.flag")).close();}
    catch(Exception ignored){}
@@ -90,6 +96,7 @@ public class BotService extends Service {
    try{new File(getFilesDir(),"pause.flag").delete();}
    catch(Exception ignored){}
    p.edit().putBoolean("desired",true)
+    .putLong("startGen",p.getLong("startGen",0)+1)
     .putInt("jedaMin",intent.getIntExtra("jedaMin",15))
     .putInt("jedaMax",intent.getIntExtra("jedaMax",30))
     .putString("mode",intent.getStringExtra("mode"))
@@ -97,7 +104,7 @@ public class BotService extends Service {
     .putBoolean("tanpaLike",intent.getBooleanExtra("tanpaLike",false))
     .putBoolean("manasin",intent.getBooleanExtra("manasin",true))
     .putBoolean("autoWd",intent.getBooleanExtra("autoWd",true))
-    .putLong("startedAt",System.currentTimeMillis()).apply();
+    .putLong("startedAt",System.currentTimeMillis()).commit();
   }
   if(!desired()){stopSelf();return START_NOT_STICKY;}
   startForeground(1,buildNotif("Bot bekerja di background — ketuk STOP buat berhenti bersih"));
@@ -115,6 +122,7 @@ public class BotService extends Service {
   final boolean manasin=p.getBoolean("manasin",true);
   final boolean autoWd=p.getBoolean("autoWd",true);
   RUNNING=true;
+  final long myGen=p.getLong("startGen",0);
   thread=new Thread(()->{
    long wakeAt=System.currentTimeMillis();
    Thread monitor=new Thread(()->{
@@ -135,14 +143,34 @@ public class BotService extends Service {
      }catch(Exception ignored){}}});
    monitor.setDaemon(true);monitor.start();
    try{
+    // v4.0 STOP yang ditekan sesudah START tapi sebelum thread
+    // ini masuk: generasi stop lebih baru / desired mati =
+    // run dibatalkan, stop.flag tidak dihapus sepihak.
+    if(!desired()||prefs().getLong("stopGen",0)>0
+      &&prefs().getLong("stopAtGen",-1)>=myGen){
+     try(FileWriter w=new FileWriter(
+       new File(getFilesDir(),"bot.log"),true)){
+      w.write("STOP sebelum bot mulai, run dibatalkan\n");}
+     catch(Exception ignored){}
+     // START baru yang datang selagi thread lama ini belum masuk
+     // tidak boleh hilang: jadwalkan nyala generasi baru.
+     if(desired()&&prefs().getLong("startGen",0)>myGen)
+      scheduleRestart(1000);
+    }else{
     if(!Python.isStarted())Python.start(new AndroidPlatform(this));
     Python py=Python.getInstance();
     py.getModule("sys").put("stdout",py.getBuiltins().callAttr("open",
       new File(getFilesDir(),"bot.log").getAbsolutePath(),"a",1));
     py.getModule("sys").put("stderr",py.getModule("sys").get("stdout"));
-    py.getModule("bot_bridge").callAttr("run_bot",
+    int rc=py.getModule("bot_bridge").callAttr("run_bot",
       getFilesDir().getAbsolutePath(),jedaMin,jedaMax,mode,
-      brutal,tanpaLike,manasin,autoWd);
+      brutal,tanpaLike,manasin,autoWd).toInt();
+    if(rc==3){
+     // lock eksekusi bridge: run manual lagi jalan, Auto
+     // ditolak. desired dimatikan biar tidak restart sendiri
+     // dan UI tidak mengklaim bot jalan.
+     prefs().edit().putBoolean("desired",false).commit();}
+    }
    }catch(Exception e){try(FileWriter w=new FileWriter(
      new File(getFilesDir(),"bot.log"),true)){
      w.write("ERROR service: "+e+"\n");}catch(Exception ignored){}}

@@ -1,4 +1,4 @@
-import os, sys, json, re, traceback
+import os, sys, json, re, traceback, threading, time, functools
 from pathlib import Path
 
 JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}")
@@ -9,7 +9,154 @@ def _bind(files_dir):
     bot.PROFILES_DIR = Path(files_dir) / "profiles"
     bot.ACTIVE_PROFILE_FILE = bot.PROFILES_DIR / "active.txt"
     Path(files_dir).mkdir(parents=True, exist_ok=True)
+    _install_toggle_guard(bot)
     return bot
+
+# ---------- v4.0: satu lock eksekusi + toggle live + capture aman ----------
+_EXEC_LOCK = threading.Lock()
+_EXEC_OWNER = {"label": ""}
+_GUARD_LAST = [0.0]
+
+def _try_exec(label):
+    """Satu run dalam satu waktu: Auto / 1 tugas / Loop5 / dry /
+    info / logout tidak bisa dobel (cookie sama, state sama)."""
+    if _EXEC_LOCK.acquire(False):
+        _EXEC_OWNER["label"] = label
+        return True
+    return False
+
+def _end_exec():
+    _EXEC_OWNER["label"] = ""
+    try:
+        _EXEC_LOCK.release()
+    except Exception:
+        pass
+
+def _exec_busy_label():
+    if _EXEC_LOCK.locked():
+        return _EXEC_OWNER["label"] or "Run lain"
+    return ""
+
+def exec_state_json(files_dir):
+    label = _exec_busy_label()
+    return json.dumps({"busy": bool(label), "label": label})
+
+def _guard_running(action):
+    label = _exec_busy_label()
+    if label:
+        return (f"Ditolak: {label} lagi jalan \u2014 STOP dulu "
+                f"sebelum {action} (anti kontaminasi profil/cookie)")
+    return ""
+
+def _toggle_off(bot):
+    """Toggle Token/Cookie OFF dibaca dari state tiap cek."""
+    try:
+        st = bot.load_state()
+    except Exception:
+        return ""
+    if not st.get("pr_enabled", True):
+        return "Token pr.social DINONAKTIFKAN (toggle OFF)"
+    if not st.get("ig_enabled", True):
+        return "Cookie IG DINONAKTIFKAN (toggle OFF)"
+    return ""
+
+def _install_toggle_guard(bot):
+    """v4.0 toggle OFF berlaku LIVE: _check_stop core (dipanggil
+    tiap putaran Auto + jeda Loop5) ikut mengecek toggle, jadi
+    OFF di tengah jalan menghentikan run di titik cek berikut.
+    Throttle 1,5 dtk biar tidak baca state tiap panggilan."""
+    if getattr(bot, "_prbot_toggle_guard", False):
+        return
+    orig = bot._check_stop
+    def _guarded():
+        orig()
+        now = time.monotonic()
+        if now - _GUARD_LAST[0] < 1.5:
+            return
+        _GUARD_LAST[0] = now
+        msg = _toggle_off(bot)
+        if msg:
+            try:
+                bot.log("STOP: " + msg + " \u2014 bot berhenti, "
+                        "nyalakan toggle lalu START lagi")
+            except Exception:
+                pass
+            raise KeyboardInterrupt(msg)
+    bot._check_stop = _guarded
+    bot._prbot_toggle_guard = True
+
+def _stop_flag_exists(files_dir):
+    return (Path(files_dir) / "stop.flag").exists()
+
+def _safe_json(fn):
+    """Error bridge diteruskan apa adanya sebagai JSON error,
+    bukan jadi error parse JSON di UI."""
+    @functools.wraps(fn)
+    def wrap(*a, **k):
+        try:
+            return fn(*a, **k)
+        except Exception as e:
+            return json.dumps(
+                {"error": f"{type(e).__name__}: {e}"})
+    return wrap
+
+class _CapBuf:
+    """Buffer capture ber-cap (simpan ekor 200KB)."""
+    def __init__(self, cap=200000):
+        self.parts = []; self.size = 0; self.cap = cap
+    def write(self, txt):
+        self.parts.append(txt); self.size += len(txt)
+        while self.size > self.cap and len(self.parts) > 1:
+            self.size -= len(self.parts.pop(0))
+        return len(txt)
+    def getvalue(self):
+        return "".join(self.parts)
+
+class _Tee:
+    """stdout tee: tulisan thread capture diduplikasi ke buffer
+    dialog, tapi SELALU tetap ditulis ke stdout asli (bot.log).
+    Dry-run/Info tidak lagi membajak stdout global."""
+    def __init__(self, orig):
+        self._orig = orig
+        self._local = threading.local()
+    def write(self, txt):
+        buf = getattr(self._local, "buf", None)
+        if buf is not None:
+            try:
+                buf.write(txt)
+            except Exception:
+                pass
+        return self._orig.write(txt)
+    def flush(self):
+        try:
+            return self._orig.flush()
+        except Exception:
+            pass
+    def __getattr__(self, name):
+        return getattr(self._orig, name)
+
+def _install_tee():
+    if not isinstance(sys.stdout, _Tee):
+        sys.stdout = _Tee(sys.stdout)
+    return sys.stdout
+
+def _wd_manual_restore(bot, files_dir):
+    """Withdraw manual menyalakan WD_ENABLED sementara; kalau
+    proses mati di tengah, marker ini memulihkan OFF pada cek
+    berikutnya (bukan tertinggal ON diam-diam)."""
+    p = Path(files_dir) / "wd_manual_restore.flag"
+    if not p.exists() or _exec_busy_label():
+        return
+    try:
+        bot._save_wd_config(WD_ENABLED=False)
+        bot._config_cache = None
+    except Exception:
+        pass
+    try:
+        p.unlink()
+    except Exception:
+        pass
+
 
 def _clean(s):
     return (s or "").strip().strip('"').strip("'").strip()
@@ -45,6 +192,9 @@ def _missing(cfg):
 
 def setup_config(files_dir, ig_cookie, pr_token, ig_username):
     bot = _bind(files_dir)
+    _busy = _guard_running("Setup")
+    if _busy:
+        return _busy
     cookie, token = _parse_paste(ig_cookie, pr_token)
     p = bot.config_file()  # v1.3: profil aktif, bukan selalu utama
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -109,6 +259,7 @@ def setup_ig(files_dir, ig_cookie, ig_username):
     what = "Cookie IG tersimpan. " if cookie else "Username IG tersimpan (cookie lama tetap). "
     return what + ("Masih kurang: " + r.split("kurang:")[-1].strip() if "kurang" in r else "Setup lengkap, tinggal CEK SESI / START")
 
+@_safe_json
 def validate_config(files_dir):
     bot = _bind(files_dir)
     bot._config_cache = None
@@ -118,14 +269,21 @@ def validate_config(files_dir):
         miss.append("Token pr.social NONAKTIF (nyalakan toggle di Dashboard)")
     if not st.get("ig_enabled", True):
         miss.append("Cookie IG NONAKTIF (nyalakan toggle di Dashboard)")
+    warnings = []
     if bot._suspended_info():
-        miss.append("Tanda suspend aktif: verifikasi ulang saat "
-                    "START, kalau belum pulih pindah profil sehat")
-    return json.dumps({"missing": miss})
+        # v4.0: tanda suspend saja tidak memblokir START \u2014
+        # core memverifikasi ulang; UI minta konfirmasi dulu.
+        warnings.append(
+            "Tanda SUSPEND aktif: START akan verifikasi ulang "
+            "ke IG, kalau belum pulih bot berhenti dan pindah "
+            "profil sehat disarankan")
+    return json.dumps({"missing": miss, "warnings": warnings})
 
+@_safe_json
 def dashboard_json(files_dir, force=False):
     bot = _bind(files_dir)
     bot._config_cache = None
+    _wd_manual_restore(bot, files_dir)
     cfg = bot.load_config()
     out = {"missing": _missing(cfg), "username": cfg.get("IG_USERNAME", ""),
            "balance": None, "wd_target": 0.10, "paid": None,
@@ -139,6 +297,8 @@ def dashboard_json(files_dir, force=False):
            "hari_ini": None, "progress": None, "unknown": None,
            "sumber": "", "sinkron": "", "truncated": False,
            "wd_status": "", "wd_detail": {}, "pr_enabled": True, "ig_enabled": True,
+           "wd_method": "", "wd_threshold": None, "wd_address": "",
+           "sinkron_label": "",
            "hari_ini_reward": None, "kemarin_reward": None,
            "pct_vs_kemarin": None, "pending_review_usd": None,
            "total_ditarik": None, "jumlah_wd": None,
@@ -176,6 +336,16 @@ def dashboard_json(files_dir, force=False):
         out["wd_status"] = bot._wd_status_line()
         out["wd_detail"] = bot._wd_detail()
         out["suspended"] = bool(bot._suspended_info())
+        _wdc = bot._wd_config()
+        out["wd_method"] = _wdc.get("method") or ""
+        try:
+            out["wd_threshold"] = bot._wd_effective_threshold(
+                _wdc, _wdc["method"])
+        except Exception:
+            out["wd_threshold"] = None
+        _addr = _wdc.get("address") or ""
+        out["wd_address"] = ((_addr[:6] + "\u2026" + _addr[-4:])
+                             if len(_addr) > 12 else _addr)
     except Exception:
         pass
     try:
@@ -216,17 +386,46 @@ def dashboard_json(files_dir, force=False):
         except Exception as e:
             out["error"]=f"cek server gagal: {type(e).__name__}"
     out.pop("_ledger_reward", None)
+    # v4.0 label sinkron jujur: server / cache / ledger beda.
+    _src = out.get("sumber") or ""
+    if _src == "server":
+        out["sinkron_label"] = "sinkron web"
+    elif _src.startswith("cache"):
+        out["sinkron_label"] = "cache sinkron terakhir (server gagal)"
+    elif _src:
+        out["sinkron_label"] = "ledger lokal (estimasi, belum sinkron)"
+    else:
+        out["sinkron_label"] = "belum sinkron"
     return json.dumps(out)
 
 def run_bot(files_dir, jeda_min, jeda_max, mode,
             brutal=True, tanpa_like=False, manasin=True, auto_wd=True):
+    if not _try_exec("Auto"):
+        print(f"START ditolak: {_exec_busy_label()} lagi jalan, "
+              "STOP/tunggu selesai dulu (anti dobel)", flush=True)
+        return 3
+    try:
+        return _run_bot_inner(files_dir, jeda_min, jeda_max, mode,
+                              brutal, tanpa_like, manasin, auto_wd)
+    finally:
+        _end_exec()
+
+def _run_bot_inner(files_dir, jeda_min, jeda_max, mode,
+                   brutal=True, tanpa_like=False, manasin=True,
+                   auto_wd=True):
     bot = _bind(files_dir)
     bot.STOP_FILE = Path(files_dir) / "stop.flag"
     bot.PAUSE_FILE = Path(files_dir) / "pause.flag"
-    try:
-        bot.STOP_FILE.unlink()
-    except Exception:
-        pass
+    _install_tee()
+    # v4.0 generasi STOP: stop.flag TIDAK dihapus di sini. Flag
+    # dibersihkan hanya oleh niat START eksplisit (BotService)
+    # sebelum thread dibuat; STOP yang ditekan sesudah START
+    # tapi sebelum thread masuk sini tetap menang.
+    if _stop_flag_exists(files_dir):
+        print("STOP sudah diminta sebelum bot mulai, "
+              "run dibatalkan", flush=True)
+        _write_status(files_dir, "berhenti", "STOP sebelum mulai")
+        return 0
     bot._config_cache = None  # FIX v1.2: baca config fresh tiap START
     miss = _missing(bot.load_config())
     _st = bot.load_state()
@@ -249,6 +448,12 @@ def run_bot(files_dir, jeda_min, jeda_max, mode,
         bot.save_state(st)
         bot._save_wd_config(WD_ENABLED=bool(auto_wd))
         bot._config_cache = None
+        if auto_wd:
+            try:
+                (Path(files_dir) /
+                 "wd_manual_restore.flag").unlink()
+            except Exception:
+                pass
     except Exception:
         print(traceback.format_exc(), flush=True)
     class Args:
@@ -267,8 +472,9 @@ def run_bot(files_dir, jeda_min, jeda_max, mode,
         rc = bot.cmd_auto(a)
         _write_status(files_dir, "berhenti", "selesai")
         return rc
-    except KeyboardInterrupt:
-        _write_status(files_dir, "berhenti", "STOP bersih")
+    except KeyboardInterrupt as e:
+        _write_status(files_dir, "berhenti",
+                      str(e) or "STOP bersih")
         return 0
     except SystemExit as e:
         print(f"ERROR: {e}", flush=True)
@@ -298,9 +504,13 @@ def bot_status(files_dir):
 # ---------- v1.3: semua tombol preview berfungsi ----------
 def request_stop(files_dir):
     Path(files_dir).mkdir(parents=True, exist_ok=True)
-    (Path(files_dir) / "stop.flag").write_text("stop")
-    return "STOP diminta, bot berhenti bersih (tugas aktif dibatalkan terverifikasi)"
+    (Path(files_dir) / "stop.flag").write_text(
+        f"stop {time.time():.3f}")
+    return ("STOP diminta: run Auto/manual berhenti di titik "
+            "cek berikutnya, tugas aktif diselesaikan/"
+            "dibatalkan terverifikasi oleh core")
 
+@_safe_json
 def profiles_json(files_dir):
     bot = _bind(files_dir)
     bot._config_cache = None
@@ -324,6 +534,9 @@ def profiles_json(files_dir):
 
 def switch_profile_bridge(files_dir, name):
     bot = _bind(files_dir)
+    _busy = _guard_running("pindah profil")
+    if _busy:
+        return _busy
     name = bot._clean_profile_name(name)
     if not name:
         return "Nama profil tidak valid"
@@ -363,6 +576,9 @@ def reset_suspend(files_dir, name=""):
 
 def delete_profile(files_dir, name):
     bot = _bind(files_dir)
+    _busy = _guard_running("hapus profil")
+    if _busy:
+        return _busy
     name = bot._clean_profile_name(name)
     if not name or name == bot.DEFAULT_PROFILE:
         return "Profil utama tidak bisa dihapus"
@@ -376,6 +592,9 @@ def delete_profile(files_dir, name):
 
 def rename_profile(files_dir, old, new):
     bot = _bind(files_dir)
+    _busy = _guard_running("ganti nama profil")
+    if _busy:
+        return _busy
     old = bot._clean_profile_name(old); new = bot._clean_profile_name(new)
     if not old or not new or old == bot.DEFAULT_PROFILE:
         return "Nama tidak valid / profil utama tidak bisa diganti"
@@ -402,6 +621,7 @@ def check_session(files_dir):
     except Exception as e:
         return f"Cek sesi gagal: {type(e).__name__}: {e}"
 
+@_safe_json
 def settings_json(files_dir):
     bot = _bind(files_dir)
     bot._config_cache = None
@@ -423,10 +643,16 @@ def settings_json(files_dir):
 
 SPEED_PRESETS = [(5, 15), (15, 30), (45, 90), (120, 240)]
 
-def save_settings(files_dir, brutal, tanpa_like, manasin, auto_wd,
-                  mode, speed, pr_enabled=True, ig_enabled=True,
-                  jeda_min=0, jeda_max=0):
+def _save_settings_inner(files_dir, brutal, tanpa_like, manasin,
+                         auto_wd, mode, speed, pr_enabled=True,
+                         ig_enabled=True, jeda_min=0, jeda_max=0,
+                         profile=""):
     bot = _bind(files_dir)
+    # snapshot UI profil lama tidak boleh menimpa profil baru
+    # sesudah switch (save antre di executor serial UI).
+    if profile and profile != bot.active_profile():
+        return ("Gagal simpan pengaturan: profil sudah pindah "
+                f"ke {bot.active_profile()}, muat ulang dulu")
     bot._config_cache = None
     st = bot.load_state()
     st["brutal_awet"] = bool(brutal)
@@ -445,10 +671,31 @@ def save_settings(files_dir, brutal, tanpa_like, manasin, auto_wd,
     bot._set_action_mode(mode, st)
     bot._save_wd_config(WD_ENABLED=bool(auto_wd))
     bot._config_cache = None
+    if auto_wd:
+        # ON eksplisit user mengalahkan marker pemulihan WD manual
+        try:
+            (Path(files_dir) /
+             "wd_manual_restore.flag").unlink()
+        except Exception:
+            pass
     return "Pengaturan tersimpan, berlaku tugas berikutnya"
 
+def save_settings(files_dir, brutal, tanpa_like, manasin, auto_wd,
+                  mode, speed, pr_enabled=True, ig_enabled=True,
+                  jeda_min=0, jeda_max=0, profile=""):
+    """Ack jujur: sukses hanya sesudah semua tulis beres."""
+    try:
+        return _save_settings_inner(
+            files_dir, brutal, tanpa_like, manasin, auto_wd,
+            mode, speed, pr_enabled, ig_enabled, jeda_min,
+            jeda_max, profile)
+    except Exception as e:
+        return f"Gagal simpan pengaturan: {type(e).__name__}: {e}"
+
+@_safe_json
 def withdraw_info(files_dir):
     bot = _bind(files_dir); bot._config_cache = None
+    _wd_manual_restore(bot, files_dir)
     cfg = bot._wd_config(); addr = cfg.get("address") or ""
     masked = (addr[:6]+"…"+addr[-4:]) if len(addr)>12 else (addr or "alamat tersimpan di pr.social")
     thr = bot._wd_effective_threshold(cfg, cfg["method"])
@@ -490,12 +737,18 @@ def withdraw_info(files_dir):
                        "next_ready": ready["next_ready_wib"],
                        "can_withdraw": can, "reason": reason,
                        "wd_detail": det, "wd_server": srv,
-                       "auto_wd": bool(cfg["enabled"])})
+                       "auto_wd": bool(cfg["enabled"]),
+                       "auto_wd_unverified": True,
+                       "auto_wd_label": "Auto-WD belum "
+                       "terverifikasi live (endpoint submit "
+                       "belum terpetakan); WD manual Wallet "
+                       "jalur pasti"})
 
 def reset_wd(files_dir):
     bot = _bind(files_dir); bot._config_cache = None
     return bot.reset_wd_block()
 
+@_safe_json
 def wd_check_now(files_dir):
     """Tombol CEK STATUS WD SEKARANG: paksa cek server segar
     (lewati cache 60 detik + jadwal cek ulang), hasil langsung
@@ -529,6 +782,14 @@ def withdraw_now(files_dir):
         # tombol manual = niat eksplisit: aktifkan lalu submit
         # lewat jalur auto-WD yang sama (lock/pending/cooldown aman)
         was = bool(cfg["enabled"])
+        if not was:
+            # marker pemulihan kalau proses mati di tengah:
+            # WD_ENABLED tidak tertinggal ON diam-diam.
+            try:
+                (Path(files_dir) /
+                 "wd_manual_restore.flag").write_text("1")
+            except Exception:
+                pass
         bot._save_wd_config(WD_ENABLED=True)
         bot._config_cache = None
         try:
@@ -537,6 +798,11 @@ def withdraw_now(files_dir):
             if not was:  # manual tidak menyalakan Auto-WD permanen
                 bot._save_wd_config(WD_ENABLED=False)
                 bot._config_cache = None
+                try:
+                    (Path(files_dir) /
+                     "wd_manual_restore.flag").unlink()
+                except Exception:
+                    pass
         pesan = {
             "submitted": "Withdraw TERKIRIM, menunggu paid",
             "pending": "WD masih pending di server, tahan submit baru, cek ulang 5 menit",
@@ -628,7 +894,9 @@ def _history_row(e):
             "reward": float(rew or 0), "task_id": tid,
             "username": str(user), "event": ev}
 
-def history_json(files_dir, status_filter="semua", query=""):
+@_safe_json
+def history_json(files_dir, status_filter="semua", query="",
+                 offset=0, limit=200):
     bot = _bind(files_dir); bot._config_cache = None
     sy = _sync(files_dir, force=False)
     rows = list(sy.get("rows") or [])  # server, terbaru di atas
@@ -648,8 +916,14 @@ def history_json(files_dir, status_filter="semua", query=""):
             continue
         out.append(r)
     ls = bot._ledger_stats()
+    # v4.0 paging: UI tidak render 2000 kartu sekaligus.
+    _off = max(0, int(offset or 0))
+    _lim = max(1, min(2000, int(limit or 200)))
+    _page = out[_off:_off + _lim]
     return json.dumps({
-        "rows": out, "total": len(out), "truncated": False,
+        "rows": _page, "total": len(out), "shown": len(_page),
+        "offset": _off, "has_more": _off + len(_page) < len(out),
+        "error": "",
         "sumber": sy.get("sumber") or "server",
         "sinkron": sy.get("sinkron") or "",
         "selisih": sy.get("selisih"), "ledger_total": sy.get("ledger_total"),
@@ -660,11 +934,12 @@ def history_json(files_dir, status_filter="semua", query=""):
         "total_ditarik": round(ls.get("total_ditarik") or 0, 4),
         "jumlah_wd": int(ls.get("jumlah_wd") or 0)})
 
+@_safe_json
 def export_csv(files_dir):
     """CSV riwayat beneran dari ledger; Java menulis ke Download
     + share. Return JSON {filename, csv, rows}."""
     import csv as _csv, io as _io, datetime as _dt
-    data = json.loads(history_json(files_dir, "semua", ""))
+    data = json.loads(history_json(files_dir, "semua", "", 0, 2000))
     buf = _io.StringIO(); w = _csv.writer(buf)
     w.writerow(["aktivitas", "jenis", "waktu", "status", "reward",
                 "task_id", "username"])
@@ -677,6 +952,7 @@ def export_csv(files_dir):
     return json.dumps({"filename": name, "csv": buf.getvalue(),
                        "rows": len(data["rows"])})
 
+@_safe_json
 def queue_json(files_dir, action_filter="semua", query=""):
     """Antrean Task Center: tugas IG nyata dari server, read-only.
     Bot yang ambil sesuai mode (slot rebutan, ambil manual rawan
@@ -710,8 +986,12 @@ def queue_json(files_dir, action_filter="semua", query=""):
                for r in rows
                if not q or q in (str(r["task_id"]) + " "
                                  + r["username"]).lower()]
-        return json.dumps({"tasks": out[:100], "counts": counts or {},
-                           "meta": {}, "meta_text": "",
+        return json.dumps({"tasks": out[:100], "counts": {},
+                           "counts_text": "", "meta": {},
+                           "meta_text": "",
+                           "reason": "" if out else
+                           "Tidak ada tugas pending review/"
+                           "proses di riwayat server",
                            "total": len(out), "http": status,
                            "error": ""})
     out = []
@@ -723,7 +1003,8 @@ def queue_json(files_dir, action_filter="semua", query=""):
             act = "like"
         user = str(t.get("username") or t.get("target_username")
                    or t.get("target") or "")
-        row = {"id": t.get("id"), "action": act or "tugas",
+        row = {"id": t.get("id"),
+               "action": (act or "tugas")[:24],
                "username": user,
                "reward": bot._reward(t),
                "url": bot._task_url(t),
@@ -735,26 +1016,44 @@ def queue_json(files_dir, action_filter="semua", query=""):
             continue
         out.append(row)
     _meta = dict(getattr(bot, "_LAST_TASK_META", {}) or {})
+    _meta_text = bot._task_meta_text(_meta) if _meta else ""
+    _counts_text = ", ".join(
+        f"{k} {v}" for k, v in sorted((counts or {}).items())
+        if isinstance(v, (int, float)))
+    # v4.0 alasan kosong diteruskan ke UI, tidak dibuang.
+    _reason = ""
+    if not out:
+        _reason = _meta_text or (
+            "Antrean kosong dan server tidak memberi alasan "
+            "(meta kosong) \u2014 bisa jeda batas/jam, tugas "
+            "habis, atau filter; cek lagi nanti")
     return json.dumps({"tasks": out[:100], "counts": counts or {},
-                       "meta": _meta,
-                       "meta_text": bot._task_meta_text(_meta)
-                       if _meta else "",
+                       "counts_text": _counts_text,
+                       "meta": _meta, "meta_text": _meta_text,
+                       "reason": _reason,
                        "total": len(out), "http": status,
                        "error": "" if status == 200 else
                        f"server HTTP {status}"})
 
+@_safe_json
 def alerts_json(files_dir):
     """Pusat alert: crash/suspend/cooldown/WD/pause/sesi."""
     bot = _bind(files_dir); bot._config_cache = None
     alerts = []
     try:
         crash = Path(files_dir) / "crash.log"
-        if crash.exists() and crash.stat().st_size:
+        # v4.0 alert crash tidak permanen: hanya <48 jam.
+        if (crash.exists() and crash.stat().st_size
+                and time.time() - crash.stat().st_mtime < 48 * 3600):
             tail = crash.read_text(
                 encoding="utf-8", errors="replace")[-2000:]
             last = [x for x in tail.splitlines() if x.strip()]
+            import datetime as _dt
+            _when = _dt.datetime.fromtimestamp(
+                crash.stat().st_mtime).strftime("%d/%m %H:%M")
             alerts.append({"level": "error", "title": "Crash terakhir",
-                           "detail": last[-1][:200] if last else ""})
+                           "detail": (_when + " \u2014 " +
+                                      (last[-1][:180] if last else ""))})
     except Exception:
         pass
     try:
@@ -784,8 +1083,11 @@ def alerts_json(files_dir):
         pass
     try:
         sess = bot._session_status_line()
-        if sess and not any(k in sess.lower()
-                            for k in ("sehat", "hidup", "ok")):
+        # v4.0: baris umur sesi ("umur 2j, rotasi...") itu info,
+        # bukan alert permanen. Alert hanya sinyal masalah nyata.
+        if sess and any(k in sess.lower() for k in (
+                "belum ada cookie", "mati", "tidak valid",
+                "challenge", "login ulang")):
             alerts.append({"level": "warn", "title": "Sesi IG",
                            "detail": sess[:200]})
     except Exception:
@@ -796,6 +1098,7 @@ def alerts_json(files_dir):
                        "detail": "; ".join(miss)})
     return json.dumps({"alerts": alerts, "count": len(alerts)})
 
+@_safe_json
 def worker_json(files_dir, running=False, notif=True, battery=True):
     """Worker Monitor komponen status asli (bukan Ready palsu)."""
     import time as _time
@@ -970,6 +1273,7 @@ def _sync(files_dir,force=False):
             "ledger_total":len(ledger_ids),"selisih":0,"via_bot":len(rows),
             "_ts":_time.time(),"profile":profile,**counts}
 
+@_safe_json
 def sync_json(files_dir,force=True):
     s=_sync(files_dir,force=bool(force))
     return json.dumps({k:v for k,v in s.items() if k!="rows"})
@@ -977,21 +1281,27 @@ def sync_json(files_dir,force=True):
 
 # ---------- v3.2: fitur menu Termux di APK (fungsi core sama) ----------
 def _capture(fn):
-    """Jalankan fungsi core, tangkap print/log buat dialog APK.
-    Log tetap masuk bot.log lewat stdout service."""
-    import contextlib, io
-    buf = io.StringIO()
+    """Jalankan fungsi core, duplikasi print/log thread ini ke
+    buffer dialog TANPA membajak stdout global: log bot tetap
+    masuk bot.log lewat tee. Thread anak core tidak ikut
+    tertangkap (tetap masuk log)."""
+    tee = _install_tee()
+    buf = _CapBuf()
+    tee._local.buf = buf
     try:
-        with contextlib.redirect_stdout(buf):
-            rc = fn()
+        rc = fn()
+    except KeyboardInterrupt as e:
+        rc = 130
+        buf.write(f"\nBerhenti: {e}\n")
     except SystemExit as e:
         rc = 2
         buf.write(f"\n{e}\n")
     except Exception as e:
         rc = 1
         buf.write(f"\nGagal: {type(e).__name__}: {e}\n")
-    txt = buf.getvalue()
-    txt = re.sub(r"\x1b\[[0-9;]*m", "", txt)
+    finally:
+        tee._local.buf = None
+    txt = re.sub(r"\x1b\[[0-9;]*m", "", buf.getvalue())
     lines = [x.rstrip() for x in txt.splitlines() if x.strip()]
     return rc, "\n".join(lines[-40:]) or "(tidak ada keluaran)"
 
@@ -1010,55 +1320,85 @@ def _args_for(bot, max_n=0):
 
 def run_one_bridge(files_dir):
     """Menu 3 Termux: jalankan 1 tugas (fungsi core sama)."""
-    bot = _bind(files_dir); bot._config_cache = None
-    bot.STOP_FILE = Path(files_dir) / "stop.flag"
-    bot.PAUSE_FILE = Path(files_dir) / "pause.flag"
+    if not _try_exec("1 tugas manual"):
+        return _guard_running("1 tugas") or "Run lain lagi jalan"
     try:
-        bot.STOP_FILE.unlink()
-    except Exception:
-        pass
-    miss = _missing(bot.load_config())
-    if miss:
-        return "Kurang: " + "; ".join(miss)
-    os.chdir(files_dir)
-    rc, txt = _capture(lambda: bot.cmd_run_one_web(_args_for(bot, 1)))
-    return f"1 tugas selesai (rc={rc})\n{txt}"
+        bot = _bind(files_dir); bot._config_cache = None
+        bot.STOP_FILE = Path(files_dir) / "stop.flag"
+        bot.PAUSE_FILE = Path(files_dir) / "pause.flag"
+        if _stop_flag_exists(files_dir):
+            return ("STOP sudah diminta sebelum mulai, run "
+                    "dibatalkan. Tekan 1 tugas lagi buat jalan.")
+        miss = _missing(bot.load_config())
+        _off = _toggle_off(bot)
+        if _off:
+            miss.append(_off + " \u2014 nyalakan toggle dulu")
+        if miss:
+            return "Kurang: " + "; ".join(miss)
+        os.chdir(files_dir)
+        rc, txt = _capture(lambda: bot.cmd_run_one_web(_args_for(bot, 1)))
+        return f"1 tugas selesai (rc={rc})\n{txt}"
+    finally:
+        _end_exec()
 
 def run_loop_bridge(files_dir, max_n=5):
-    """Menu 4 Termux: loop maks 5 tugas."""
-    bot = _bind(files_dir); bot._config_cache = None
-    bot.STOP_FILE = Path(files_dir) / "stop.flag"
-    bot.PAUSE_FILE = Path(files_dir) / "pause.flag"
+    """Menu 4 Termux: loop maks 5 tugas. Toggle OFF / STOP di
+    tengah loop menghentikan di titik cek core berikutnya."""
+    if not _try_exec("Loop 5 manual"):
+        return _guard_running("Loop 5") or "Run lain lagi jalan"
     try:
-        bot.STOP_FILE.unlink()
-    except Exception:
-        pass
-    miss = _missing(bot.load_config())
-    if miss:
-        return "Kurang: " + "; ".join(miss)
-    os.chdir(files_dir)
-    n = max(1, min(5, int(max_n or 5)))
-    rc, txt = _capture(lambda: bot.cmd_run_loop(_args_for(bot, n)))
-    return f"Loop {n} tugas selesai (rc={rc})\n{txt}"
+        bot = _bind(files_dir); bot._config_cache = None
+        bot.STOP_FILE = Path(files_dir) / "stop.flag"
+        bot.PAUSE_FILE = Path(files_dir) / "pause.flag"
+        if _stop_flag_exists(files_dir):
+            return ("STOP sudah diminta sebelum mulai, run "
+                    "dibatalkan. Tekan Loop 5 lagi buat jalan.")
+        miss = _missing(bot.load_config())
+        _off = _toggle_off(bot)
+        if _off:
+            miss.append(_off + " \u2014 nyalakan toggle dulu")
+        if miss:
+            return "Kurang: " + "; ".join(miss)
+        os.chdir(files_dir)
+        n = max(1, min(5, int(max_n or 5)))
+        rc, txt = _capture(lambda: bot.cmd_run_loop(_args_for(bot, n)))
+        return f"Loop {n} tugas selesai (rc={rc})\n{txt}"
+    finally:
+        _end_exec()
 
 def dry_run_bridge(files_dir):
     """Menu 9 Termux: dry-run, tanpa network aksi."""
-    bot = _bind(files_dir); bot._config_cache = None
-    rc, txt = _capture(lambda: bot.cmd_dry_run(None))
-    return f"Dry-run (rc={rc})\n{txt}"
+    if not _try_exec("Dry-run"):
+        return _guard_running("Dry-run") or "Run lain lagi jalan"
+    try:
+        bot = _bind(files_dir); bot._config_cache = None
+        rc, txt = _capture(lambda: bot.cmd_dry_run(None))
+        return f"Dry-run (rc={rc})\n{txt}"
+    finally:
+        _end_exec()
 
 def logout_bridge(files_dir):
     """Menu 12 Termux: hapus config lokal profil aktif."""
-    bot = _bind(files_dir); bot._config_cache = None
-    rc, txt = _capture(lambda: bot.cmd_logout(confirmed=True))
-    bot._config_cache = None
-    return txt
+    if not _try_exec("Logout"):
+        return _guard_running("Logout") or "Run lain lagi jalan"
+    try:
+        bot = _bind(files_dir); bot._config_cache = None
+        rc, txt = _capture(lambda: bot.cmd_logout(confirmed=True))
+        bot._config_cache = None
+        return txt
+    finally:
+        _end_exec()
 
 def info_akun_bridge(files_dir):
     """Menu 18 Termux: suspend + freeze + budget + tugas max.
     Tanpa prompt RESET interaktif (reset ada di kartu profil)."""
-    bot = _bind(files_dir); bot._config_cache = None
-    import types
-    rc, txt = _capture(lambda: bot.cmd_info_akun(
-        types.SimpleNamespace(reset_suspend=False)))
-    return txt
+    if not _try_exec("Info akun"):
+        return _guard_running("Info akun") or "Run lain lagi jalan"
+    try:
+        bot = _bind(files_dir); bot._config_cache = None
+        import types
+        rc, txt = _capture(lambda: bot.cmd_info_akun(
+            types.SimpleNamespace(reset_suspend=False)))
+        return txt
+    finally:
+        _end_exec()

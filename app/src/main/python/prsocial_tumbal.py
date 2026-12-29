@@ -83,6 +83,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -143,17 +144,70 @@ def active_profile() -> str:
     return name or DEFAULT_PROFILE
 
 
+# v4.0 kunci identitas run: profil aktif dikunci saat run mulai.
+# active.txt yang berubah di proses lain TIDAK menggeser
+# config/state/ledger/log run yang sedang jalan. switch_profile
+# di proses INI (menu, disengaja) melepas kunci.
+_RUN_PROFILE: str | None = None
+
+
+def _effective_profile(profile: str | None = None) -> str:
+    if profile:
+        return _clean_profile_name(profile) or DEFAULT_PROFILE
+    return _RUN_PROFILE or active_profile()
+
+
+def _lock_run_profile(force: bool = False) -> str:
+    global _RUN_PROFILE
+    if force or not _RUN_PROFILE:
+        _RUN_PROFILE = active_profile()
+    return _RUN_PROFILE
+
+
+@contextlib.contextmanager
+def _file_lock(path: Path):
+    """Lock file antar-proses best-effort (fcntl/msvcrt opsional).
+    Gagal ambil lock = jalan tanpa lock, bukan crash."""
+    fh = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(path, "a+")
+        try:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        except Exception:
+            try:
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            except Exception:
+                pass
+    except Exception:
+        fh = None
+    try:
+        yield
+    finally:
+        if fh is not None:
+            try:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+
 def config_file(profile: str | None = None) -> Path:
-    profile = _clean_profile_name(profile or active_profile()) \
-        or DEFAULT_PROFILE
+    profile = _effective_profile(profile)
     if profile == DEFAULT_PROFILE:
         return HERE / "prsocial_config.json"  # config lama, tidak ditimpa
     return PROFILES_DIR / f"{profile}.json"
 
 
 def _runs_dir(profile: str | None = None) -> Path:
-    profile = _clean_profile_name(profile or active_profile()) \
-        or DEFAULT_PROFILE
+    profile = _effective_profile(profile)
     if profile == DEFAULT_PROFILE:
         return HERE / "runs"
     return HERE / "runs" / profile
@@ -1257,6 +1311,7 @@ def spinner(label: str):
 
 
 _config_cache: dict | None = None
+_config_cache_profile: str | None = None
 _config_last_status = "belum dicek"
 _CRED_KEYS = ("PR_TOKEN", "PR_COOKIE", "IG_COOKIE", "IG_USERNAME")
 
@@ -1265,8 +1320,14 @@ def _config_backup_file() -> Path:
     return config_file().with_name(config_file().name + ".bak")
 
 
+def _logout_tombstone_file() -> Path:
+    return config_file().with_name(config_file().name + ".logout")
+
+
 def _read_config_path(path: Path):
-    """(data|None, status) status: ok/missing/empty/corrupt.
+    """(data|None, status) ok/missing/empty/corrupt/partial.
+    v4.0: dict tanpa kredensial apa pun = partial, BUKAN ok —
+    save parsial tidak boleh menimpa .bak berkredensial.
     Nilai tidak pernah dicetak/di-log."""
     try:
         raw = path.read_text(encoding="utf-8")
@@ -1282,6 +1343,8 @@ def _read_config_path(path: Path):
         return None, "corrupt"
     if not isinstance(data, dict) or not data:
         return None, "empty"
+    if not any(str(data.get(k) or "").strip() for k in _CRED_KEYS):
+        return data, "partial"
     return data, "ok"
 
 
@@ -1311,38 +1374,50 @@ def _atomic_write_json(path: Path, data: dict) -> None:
 
 
 def load_config() -> dict:
-    """Config lokal hasil `setup`. v3.3: bedakan tidak-ada/kosong/
-    rusak; rusak/kosong/hilang + backup .bak valid = restore
-    otomatis. Nilai tidak pernah dicetak/di-log."""
-    global _config_cache, _config_last_status
-    if _config_cache is None:
-        data, status = _read_config_path(config_file())
-        if status == "ok":
-            _config_cache = data
-            _config_last_status = "ada"
-        else:
-            bak, bak_status = _read_config_path(_config_backup_file())
-            if bak_status == "ok":
-                try:
-                    _atomic_write_json(config_file(), bak)
-                    _config_cache = dict(bak)
-                    _config_last_status = (
-                        f"dipulihkan dari backup .bak "
-                        f"(config {status})")
-                    print("Config lokal "
-                          + ("belum ada" if status == "missing"
-                             else "kosong/rusak")
-                          + " — dipulihkan otomatis dari backup "
-                            ".bak, tidak perlu setup ulang.")
-                except Exception:
-                    _config_cache = dict(bak)
-                    _config_last_status = (
-                        "backup .bak valid, restore file gagal")
-            else:
-                _config_cache = {}
+    """Config lokal hasil `setup`. Rusak/kosong/hilang + backup
+    .bak berkredensial = restore otomatis, KECUALI ada tombstone
+    logout (v4.0: logout tidak bangkit dari .bak). Cache berkunci
+    profil efektif. Nilai tidak pernah dicetak/di-log."""
+    global _config_cache, _config_cache_profile, _config_last_status
+    prof = _effective_profile()
+    if _config_cache is not None and _config_cache_profile == prof:
+        return _config_cache
+    data, status = _read_config_path(config_file())
+    if status == "ok":
+        _config_cache = data
+        _config_last_status = "ada"
+    elif _logout_tombstone_file().exists():
+        _config_cache = {}
+        _config_last_status = "belum ada (logout)"
+    else:
+        bak, bak_status = _read_config_path(_config_backup_file())
+        if bak_status == "ok":
+            try:
+                _atomic_write_json(config_file(), bak)
+                _config_cache = dict(bak)
                 _config_last_status = (
-                    "belum ada" if status == "missing"
-                    else f"{status} (backup tidak ada/rusak)")
+                    f"dipulihkan dari backup .bak "
+                    f"(config {status})")
+                print("Config lokal "
+                      + ("belum ada" if status == "missing"
+                         else "kosong/rusak/parsial")
+                      + " — dipulihkan otomatis dari backup "
+                        ".bak, tidak perlu setup ulang.")
+            except Exception:
+                _config_cache = dict(bak)
+                _config_last_status = (
+                    "backup .bak valid, restore file gagal")
+        elif status == "partial":
+            # Parsial tanpa kredensial (mis. WD saja): dipakai apa
+            # adanya, tapi status jujur parsial, bukan "ada".
+            _config_cache = dict(data or {})
+            _config_last_status = "parsial tanpa kredensial"
+        else:
+            _config_cache = {}
+            _config_last_status = (
+                "belum ada" if status == "missing"
+                else f"{status} (backup tidak ada/rusak)")
+    _config_cache_profile = prof
     return _config_cache
 
 
@@ -1354,51 +1429,63 @@ def config_status_line() -> str:
                         else " (backup .bak belum ada)")
     if _config_last_status.startswith("dipulihkan"):
         return "ADA — " + _config_last_status
-    if _config_last_status == "belum ada":
+    if _config_last_status.startswith("belum ada"):
         return "belum ada (setup menu 11)"
+    if _config_last_status.startswith("parsial"):
+        return ("PARSIAL tanpa kredensial — setup menu 11 "
+                "(backup berkredensial tidak ditimpa)")
     return ("RUSAK/KOSONG — " + _config_last_status
             + "; setup menu 11, jangan timpa sebelum cek")
 
 
 def save_config_atomic(data: dict) -> None:
-    """Tulis config profil aktif atomik + backup .bak (600).
-    Guard anti-timpa-kosong: save yang menghilangkan kredensial
-    yang ada di config/backup valid ditolak; file rusak tanpa
-    backup tidak ditimpa save tanpa kredensial (masih mungkin
-    diselamatkan manual). Logout eksplisit tidak lewat sini."""
-    global _config_cache, _config_last_status
+    """Tulis config profil efektif atomik + backup .bak (600),
+    di bawah lock file antar-proses. Guard anti-timpa-kosong:
+    save yang menghilangkan kredensial config/backup valid
+    ditolak (termasuk config parsial di atas .bak berkredensial);
+    file rusak tanpa backup tidak ditimpa save tanpa kredensial.
+    Save sukses = setup baru, tombstone logout dicabut."""
+    global _config_cache, _config_cache_profile, _config_last_status
     if not isinstance(data, dict):
         raise ValueError("config harus dict")
-    existing, status = _read_config_path(config_file())
-    reference = existing
-    if status != "ok":
-        bak, bak_status = _read_config_path(_config_backup_file())
-        reference = bak if bak_status == "ok" else None
-    if reference:
-        hilang = [k for k in _CRED_KEYS
-                  if str(reference.get(k) or "").strip()
-                  and not str(data.get(k) or "").strip()]
-        # PR_TOKEN/PR_COOKIE saling menggantikan.
-        if (str(reference.get("PR_TOKEN") or "").strip()
-                or str(reference.get("PR_COOKIE") or "").strip()) and \
-                (str(data.get("PR_TOKEN") or "").strip()
-                 or str(data.get("PR_COOKIE") or "").strip()):
-            hilang = [k for k in hilang
-                      if k not in ("PR_TOKEN", "PR_COOKIE")]
-        if hilang:
+    with _file_lock(config_file().with_name(
+            config_file().name + ".lock")):
+        existing, status = _read_config_path(config_file())
+        reference = existing if status == "ok" else None
+        if reference is None:
+            bak, bak_status = _read_config_path(
+                _config_backup_file())
+            reference = bak if bak_status == "ok" else None
+        if reference:
+            hilang = [k for k in _CRED_KEYS
+                      if str(reference.get(k) or "").strip()
+                      and not str(data.get(k) or "").strip()]
+            # PR_TOKEN/PR_COOKIE saling menggantikan.
+            if (str(reference.get("PR_TOKEN") or "").strip()
+                    or str(reference.get("PR_COOKIE") or "").strip()) and \
+                    (str(data.get("PR_TOKEN") or "").strip()
+                     or str(data.get("PR_COOKIE") or "").strip()):
+                hilang = [k for k in hilang
+                          if k not in ("PR_TOKEN", "PR_COOKIE")]
+            if hilang:
+                raise ValueError(
+                    "save config ditolak: menghilangkan "
+                    + ", ".join(hilang)
+                    + " dari config lengkap (guard anti-timpa-kosong)")
+        elif status in ("corrupt", "empty") and not any(
+                str(data.get(k) or "").strip() for k in _CRED_KEYS):
             raise ValueError(
-                "save config ditolak: menghilangkan "
-                + ", ".join(hilang)
-                + " dari config lengkap (guard anti-timpa-kosong)")
-    elif status in ("corrupt", "empty") and not any(
-            str(data.get(k) or "").strip() for k in _CRED_KEYS):
-        raise ValueError(
-            "save config ditolak: config lokal rusak/kosong tanpa "
-            "backup, save tanpa kredensial tidak boleh menimpanya")
-    _atomic_write_json(config_file(), data)
-    _atomic_write_json(_config_backup_file(), data)
-    _config_cache = dict(data)
-    _config_last_status = "ada"
+                "save config ditolak: config lokal rusak/kosong tanpa "
+                "backup, save tanpa kredensial tidak boleh menimpanya")
+        _atomic_write_json(config_file(), data)
+        _atomic_write_json(_config_backup_file(), data)
+        try:
+            _logout_tombstone_file().unlink()
+        except Exception:
+            pass
+        _config_cache = dict(data)
+        _config_cache_profile = _effective_profile()
+        _config_last_status = "ada"
 
 
 def _fmt_umur(ts) -> str:
@@ -1546,17 +1633,18 @@ def cmd_setup(_args=None) -> int:
 
 def cmd_logout(_args=None, confirmed: bool = False) -> int:
     """Logout wajib konfirmasi ketik LOGOUT (APK: dialog konfirmasi
-    lalu confirmed=True). File dipindah jadi .bak-logout, bukan
-    unlink permanen — bisa dipulihkan manual."""
-    global _config_cache, _config_last_status
-    if not config_file().exists():
+    lalu confirmed=True). v4.0 tuntas: config dipindah .bak-logout
+    (pulih manual), .bak DIHAPUS, tombstone ditulis supaya
+    load_config tidak restore diam-diam sesudah restart."""
+    global _config_cache, _config_cache_profile, _config_last_status
+    if not config_file().exists() and \
+            not _config_backup_file().exists():
         print("Tidak ada config lokal.")
         return 0
     if not confirmed:
         try:
-            ans = input("Logout menghapus config profil aktif "
-                        "(dipindah ke .bak-logout). "
-                        "Ketik LOGOUT buat lanjut: ").strip()
+            ans = input("Logout menghapus config + backup profil "
+                        "efektif. Ketik LOGOUT buat lanjut: ").strip()
         except (EOFError, KeyboardInterrupt):
             print("\nLogout dibatalkan, config tetap.")
             return 1
@@ -1565,33 +1653,53 @@ def cmd_logout(_args=None, confirmed: bool = False) -> int:
             return 1
     dest = config_file().with_name(
         config_file().name + ".bak-logout")
-    config_file().replace(dest)
+    if config_file().exists():
+        config_file().replace(dest)
+        try:
+            os.chmod(dest, 0o600)
+        except Exception:
+            pass
     try:
-        os.chmod(dest, 0o600)
+        _config_backup_file().unlink()
+    except Exception:
+        pass
+    try:
+        fd = os.open(_logout_tombstone_file(),
+                     os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.write(fd, str(int(time.time())).encode())
+        os.close(fd)
     except Exception:
         pass
     _config_cache = {}
-    _config_last_status = "belum ada"
-    print(f"Config lokal dipindah ke {dest.name} "
-          "(bisa dipulihkan manual, backup .bak tetap ada).")
+    _config_cache_profile = _effective_profile()
+    _config_last_status = "belum ada (logout)"
+    print(f"Logout tuntas: config dipindah ke {dest.name}, backup "
+          ".bak dihapus, tidak akan restore otomatis.")
     return 0
 
 
 def switch_profile(name: str) -> str:
-    """Ganti profil aktif. Config profil lain tidak ditimpa;
-    profil utama tetap prsocial_config.json yang lama."""
-    global _config_cache, _LAST_BALANCE, _LAST_TOTAL_EARNED
+    """Ganti profil aktif (disengaja, proses ini). Kunci run +
+    cache config/WD dilepas; config profil lain tidak ditimpa."""
+    global _config_cache, _config_cache_profile, _RUN_PROFILE
+    global _LAST_BALANCE, _LAST_TOTAL_EARNED
     global _LAST_WD_RESULT, _MENU_WD_LAST_CHECK
     name = _clean_profile_name(name) or DEFAULT_PROFILE
     PROFILES_DIR.mkdir(parents=True, exist_ok=True)
     ACTIVE_PROFILE_FILE.write_text(name + "\n", encoding="utf-8")
+    _RUN_PROFILE = None
     _config_cache = None
+    _config_cache_profile = None
     globals()["_config_last_status"] = "belum dicek"
     _LAST_BALANCE = ""
     _LAST_TOTAL_EARNED = None
     _LAST_WD_RESULT = ""
     _MENU_WD_LAST_CHECK = 0.0
     _MENU_STATS_CACHE.update(profile=None, at=0.0, data=None)
+    _wd_cache = globals().get("_WD_SERVER_CACHE")
+    if isinstance(_wd_cache, dict):
+        _wd_cache.update(ts=0.0, saved=None, info=None,
+                         entries=[], reachable=False, profile=None)
     return name
 
 
@@ -1696,6 +1804,59 @@ def _read_json_file(path: Path) -> dict:
         return {}
 
 
+def _read_domain_file(path: Path) -> dict:
+    """Baca file domain state. v4.0 rusak TIDAK diam {}: file
+    dikarantina .corrupt-<ts>, backup domain .bak dicoba restore,
+    log jujur. Domain lain tidak ikut hilang."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except Exception:
+        raw = ""
+    if raw.strip():
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    # kosong/rusak/bukan dict
+    bak = path.with_name(path.name + ".bak")
+    bak_data = None
+    try:
+        parsed = json.loads(bak.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            bak_data = parsed
+    except Exception:
+        bak_data = None
+    quarantine = None
+    if path.exists() and raw.strip():
+        quarantine = path.with_name(
+            f"{path.name}.corrupt-{int(time.time())}")
+        try:
+            path.replace(quarantine)
+        except Exception:
+            quarantine = None
+    if bak_data is not None:
+        try:
+            shutil.copyfile(bak, path)
+        except Exception:
+            pass
+        log(f"PERINGATAN state {path.name} rusak/kosong"
+            + (f", dikarantina ke {quarantine.name}"
+               if quarantine else "")
+            + ", dipulihkan dari backup domain .bak")
+        return bak_data
+    if raw.strip():
+        log(f"PERINGATAN state {path.name} rusak"
+            + (f", dikarantina ke {quarantine.name}"
+               if quarantine else "")
+            + ", backup domain tidak ada/rusak — domain ini "
+              "mulai kosong, domain lain utuh")
+    return {}
+
+
 def _load_state_disk(profile: str | None = None) -> dict:
     """Baca gabungan domain dari disk (+ migrasi state.json lama
     sekali jalan kalau file domain belum ada)."""
@@ -1705,55 +1866,77 @@ def _load_state_disk(profile: str | None = None) -> dict:
         f = _domain_file(dom, profile)
         if f.exists():
             ada_domain = True
-            merged.update(_read_json_file(f))
+            merged.update(_read_domain_file(f))
     legacy = _runs_dir(profile) / "state.json"
     if not ada_domain and legacy.exists():
-        merged = _read_json_file(legacy)
+        merged = _read_domain_file(legacy)
         if profile is None or _clean_profile_name(profile) == \
-                active_profile():
-            _write_state_domains(merged)  # migrasi sekali jalan
+                _effective_profile():
+            _write_state_domains(merged, profile)
     return {k: v for k, v in merged.items()
             if _state_domain(k) is not None}
 
 
-def _write_state_domains(st: dict) -> None:
+def _write_state_domains(st: dict,
+                         profile: str | None = None) -> None:
     by_dom: dict = {d: {} for d in _STATE_DOMAINS}
     for k, v in st.items():
         dom = _state_domain(k)
         if dom:
             by_dom[dom][k] = v
     for dom, data in by_dom.items():
-        f = _domain_file(dom)
+        f = _domain_file(dom, profile)
         f.parent.mkdir(parents=True, exist_ok=True)
         tmp = f.with_name(
             f".state-{dom}.{os.getpid()}."
             f"{random.randrange(1 << 30)}.tmp")
         tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
         tmp.replace(f)
+        try:  # backup domain buat restore kalau file rusak
+            shutil.copyfile(
+                f, f.with_name(f.name + ".bak"))
+        except Exception:
+            pass
+
+
+class _StateDict(dict):
+    """dict state yang bisa di-weakref buat baseline registry."""
+
+
+def _prune_baselines() -> None:
+    for key in [k for k, v in _STATE_BASELINES.items()
+                if v[0]() is None]:
+        _STATE_BASELINES.pop(key, None)
 
 
 def load_state() -> dict:
     with _STATE_LOCK:
-        st = _load_state_disk()
-        # Baseline PER OBJEK: salinan basi objek lain tidak boleh
-        # menghidupkan key yang sudah di-reset objek ini.
-        _STATE_BASELINES[id(st)] = (st, json.loads(json.dumps(st)))
-        while len(_STATE_BASELINES) > 64:
-            _STATE_BASELINES.pop(next(iter(_STATE_BASELINES)))
+        st = _StateDict(_load_state_disk())
+        # Baseline PER OBJEK, dibersihkan weakref saat objek mati
+        # — TIDAK FIFO evict (v4.0: eviction menghidupkan suspend
+        # yang sudah di-reset lewat objek basi).
+        _prune_baselines()
+        _STATE_BASELINES[id(st)] = (
+            weakref.ref(st), json.loads(json.dumps(st)),
+            _effective_profile())
         return st
 
 
 def save_state(st: dict) -> None:
-    """Simpan per domain. Hanya key yang berubah dari baseline
-    load proses ini yang diterapkan ke isi disk terbaru, jadi
-    salinan basi proses lain tidak menghidupkan reset domain
-    lain (mis. tanda suspend yang barusan dihapus)."""
-    with _STATE_LOCK:
+    """Simpan per domain di bawah lock antar-proses. Hanya key
+    yang berubah dari baseline load objek ini yang diterapkan ke
+    disk terbaru profil efektif (terkunci run)."""
+    with _STATE_LOCK, _file_lock(_runs_dir() / "state.lock"):
         disk = _load_state_disk()
         entry = _STATE_BASELINES.get(id(st))
-        # Objek tidak dikenal (dibangun manual): baseline = isi
-        # disk, jadi hanya beda eksplisit dari disk yang masuk.
-        base = entry[1] if entry and entry[0] is st else dict(disk)
+        known = bool(entry and entry[0]() is st)
+        if known and entry[2] != _effective_profile():
+            log("PERINGATAN save_state: baseline profil "
+                f"{entry[2]} != profil efektif "
+                f"{_effective_profile()}, hanya beda eksplisit "
+                "dari disk yang diterapkan")
+            known = False
+        base = entry[1] if known else dict(disk)
         for k in set(base) | set(st):
             if _state_domain(k) is None:
                 continue
@@ -1762,9 +1945,10 @@ def save_state(st: dict) -> None:
             elif k not in st and k in base:
                 disk.pop(k, None)
         _write_state_domains(disk)
-        _STATE_BASELINES[id(st)] = (st, json.loads(json.dumps(disk)))
-        # Salinan pemanggil diselaraskan ke hasil merge supaya
-        # baca berikutnya di proses ini tidak basi.
+        if isinstance(st, _StateDict):
+            _STATE_BASELINES[id(st)] = (
+                weakref.ref(st), json.loads(json.dumps(disk)),
+                _effective_profile())
         for k in list(st):
             if _state_domain(k) is None or k not in disk:
                 st.pop(k, None)
@@ -1934,14 +2118,15 @@ def _suspend_suggestion() -> str:
 
 def _is_pr_suspend_signal(status: int, err: str) -> bool:
     """Start ditolak karena IG terhubung tidak ditemukan/diblokir.
-    402 + could not find your Instagram account = kasus suspend
-    tumbak 2026-12-27. Slot-taken biasa TIDAK masuk sini."""
+    v4.0: "target account blocked" BUKAN suspend profil sendiri."""
     low = str(err or "").lower()
+    if "target" in low and "block" in low:
+        return False
     if any(k in low for k in ("could not find your instagram",
                               "couldn't find your instagram",
                               "instagram account not found",
-                              "account is blocked",
-                              "account blocked",
+                              "your instagram account is disabled",
+                              "your instagram account is suspended",
                               "account disabled",
                               "account suspended",
                               "exact username")):
@@ -1949,14 +2134,39 @@ def _is_pr_suspend_signal(status: int, err: str) -> bool:
     return status == 402 and "instagram" in low
 
 
+_SUSPEND_STRONG = (
+    "/accounts/disabled",
+    "your account has been disabled",
+    "your account has been suspended",
+    "we suspended your account",
+    "we disabled your account",
+    "akun anda telah dinonaktifkan",
+    "akun anda telah ditangguhkan",
+    "kami menonaktifkan akun anda",
+    "kami menonaktifkan akun ini",
+    "kami menangguhkan akun anda",
+)
+
+
 def _is_ig_suspend_text(text: str) -> bool:
+    """v4.0 bukti KUAT saja: frasa eksplisit akun sendiri.
+    Substring disabled/suspended polos (shell/bio/target) tidak
+    menandai profil sendiri suspend permanen."""
     low = str(text or "").lower()
-    return any(k in low for k in (
-        "/accounts/disabled", "account disabled",
-        "akun dinonaktifkan", "kami menonaktifkan akun",
-        "your account has been disabled",
-        "account suspended", "akun ditangguhkan",
-        "we suspended your account"))
+    if "target" in low and "block" in low:
+        return False
+    return any(k in low for k in _SUSPEND_STRONG)
+
+
+def _is_ig_suspend_data(data: dict, msg: str = "") -> bool:
+    """Suspend dari JSON: status/message eksplisit, bukan blob."""
+    status_v = str((data or {}).get("status") or "").lower()
+    if status_v in ("disabled", "suspended", "account_disabled",
+                    "account_suspended"):
+        return True
+    text = " ".join(str((data or {}).get(k) or "")
+                    for k in ("error", "message", "title"))
+    return _is_ig_suspend_text(text + " " + str(msg or ""))
 
 
 def _freeze_estimate(now: float | None = None,
@@ -2289,7 +2499,7 @@ def _html_diag(raw: str, final_url: str = "",
             for r in (redirects or [])):
         markers.append("riskyContactpoint")
     if "feedback_required" in low \
-            or "please wait a few minutes" in low:
+            or "pleasewaitafewminutes" in low.replace(" ", ""):
         markers.append("feedback")
     if _is_ig_suspend_text(low) or "/accounts/disabled" in path:
         markers.append("suspend")
@@ -2408,6 +2618,62 @@ def _parse(raw: str, diag: dict | None = None) -> dict:
         # cukup diagnostik aman _html_diag.
         return {"error": "bad_json_response",
                 "diag": diag or _html_diag(raw)}
+
+
+# ---------- v4.0 vonis respons pr.social ketat ----------
+_PR_OK_CODES = {"ok", "success", "successful", "queued",
+                "on_check", "approved", "completed", "submitted",
+                "created", "pending", "processing"}
+
+
+def _pr_error_text(res) -> str:
+    if not isinstance(res, dict):
+        return "respons bukan objek"
+    return str(res.get("error") or res.get("message") or "")
+
+
+def _pr_response_ok(status, res, allow_task: bool = False) -> bool:
+    """Sukses HANYA 2xx + ok/success eksplisit true, atau (start)
+    payload tugas valid. error/HTML(bad_json)/network(0)/
+    success:false TIDAK pernah sukses."""
+    try:
+        status = int(status)
+    except Exception:
+        return False
+    if not (200 <= status < 300) or not isinstance(res, dict):
+        return False
+    if res.get("error") or res.get("ok") is False or \
+            res.get("success") is False:
+        return False
+    if res.get("ok") is True or res.get("success") is True:
+        return True
+    code = str(res.get("code") or res.get("status") or "").lower()
+    if code in _PR_OK_CODES:
+        return True
+    if allow_task:
+        task = res.get("task")
+        if isinstance(task, dict) and (task.get("id")
+                                       or task.get("url")):
+            return True
+        if res.get("task_id") or res.get("assignment_id"):
+            return True
+    return False
+
+
+def _pr_not_active(status, res) -> bool:
+    """NOT_ACTIVE: 2xx/404/409 + bukti teks, atau 400 + code
+    NOT_ACTIVE eksplisit (bukti live server balas 400)."""
+    try:
+        status = int(status)
+    except Exception:
+        return False
+    if not isinstance(res, dict):
+        return False
+    if str(res.get("code") or "").upper() == "NOT_ACTIVE":
+        return 200 <= status < 300 or status in (400, 404, 409)
+    if not (200 <= status < 300 or status in (404, 409)):
+        return False
+    return "no active task" in _pr_error_text(res).lower()
 
 
 class PrSocial:
@@ -2688,12 +2954,17 @@ class IGWeb:
 
     def _classify(self, status: int, data: dict, path: str,
                   lookup: bool = False) -> None:
+        """v4.0 urutan: network(0) error -> suspend bukti kuat ->
+        risky/challenge -> login -> feedback -> 429 lookup.
+        Pola please-wait cocok blob tanpa spasi."""
+        if status == 0:
+            raise IGEndpointError(
+                f"network error IG di {path} (status=0, bukan "
+                f"sukses, sesi belum tentu mati): "
+                f"{_pr_error_text(data)}")
         blob = json.dumps(data).lower().replace(" ", "")
         msg = str(data.get("error") or data.get("message") or "")
         if data.get("error") == "bad_json_response":
-            # v3.7 klasifikasi HTML dibedakan dari marker diag,
-            # bukan satu pesan generik. HTML mentah/nilai rahasia
-            # tidak pernah masuk pesan ini.
             diag = data.get("diag") or {}
             markers = set(diag.get("markers") or [])
             dtxt = _diag_text(diag)
@@ -2701,18 +2972,6 @@ class IGWeb:
                 raise IGSuspended(
                     f"IG akun suspend/disabled (HTML) "
                     f"status={status} di {path}; {dtxt}")
-            # v3.8 vonis mati HANYA bukti kuat: 401, path final
-            # /accounts/login (redirect), atau form login asli di
-            # homepage. HTML lookup (topsearch/search/web_profile)
-            # 404/5xx + loginLink/loginForm = endpoint error,
-            # rantai user_id lanjut jalur berikutnya.
-            if status == 401 or "loginPath" in markers or (
-                    "loginForm" in markers and not lookup
-                    and path.split("?")[0] in ("/", "")):
-                raise IGSessionDead(
-                    f"cookie IG mati/login HTML status={status} "
-                    f"di {path}; {dtxt} - ambil cookie baru lalu "
-                    f"menu Setup")
             if "riskyContactpoint" in markers:
                 raise IGChallenge(
                     f"IG minta verifikasi titik kontak "
@@ -2725,12 +2984,19 @@ class IGWeb:
                     f"IG challenge/checkpoint HTML status={status} "
                     f"di {path}; {dtxt} - buka aplikasi IG, "
                     f"selesaikan verifikasi manual")
+            # Vonis mati HANYA bukti kuat: 401, path final login,
+            # form login asli di homepage (v3.8, jangan regresi).
+            if status == 401 or "loginPath" in markers or (
+                    "loginForm" in markers and not lookup
+                    and path.split("?")[0] in ("/", "")):
+                raise IGSessionDead(
+                    f"cookie IG mati/login HTML status={status} "
+                    f"di {path}; {dtxt} - ambil cookie baru lalu "
+                    f"menu Setup")
             if "feedback" in markers:
                 raise IGBlocked(
                     f"IG spam/feedback HTML status={status} "
                     f"di {path}; {dtxt}")
-            # v3.9 HTML 429 lookup = rate-limit endpoint, bukan
-            # failed biasa (dulu cabang bad_json jalan duluan).
             if status == 429:
                 if lookup:
                     raise IGLookupRateLimit(
@@ -2745,14 +3011,9 @@ class IGWeb:
                 f"(status={status}); {dtxt}; sesi belum tentu "
                 f"mati, jangan setup ulang cookie sebelum "
                 f"diagnostik ini dibaca")
-        if _is_ig_suspend_text(blob) or _is_ig_suspend_text(msg):
+        if _is_ig_suspend_data(data, msg):
             raise IGSuspended(f"IG akun suspend/disabled "
                               f"status={status} {msg}")
-        if any(k in blob for k in ("feedback_required",
-                                   "please wait a few minutes")) \
-                or data.get("spam") is True:
-            # feedback_required/spam = block aksi asli, di mana pun.
-            raise IGBlocked(f"IG spam/feedback status={status} {msg}")
         if any(k in blob for k in ("update_risky_contactpoint",
                                    "risky_contactpoint",
                                    "consent_required")):
@@ -2761,6 +3022,19 @@ class IGWeb:
                 f"status={status} di {path} {msg} - selesaikan "
                 f"prompt verifikasi email/nomor di aplikasi IG, "
                 f"jangan setup ulang cookie")
+        if any(k in blob for k in ("challenge_required",
+                                   "checkpoint_required")):
+            raise IGChallenge(f"IG challenge/checkpoint status={status} "
+                              f"{msg} - buka aplikasi IG, selesaikan "
+                              f"verifikasi manual")
+        if status == 401 or "login_required" in blob:
+            raise IGSessionDead(
+                f"cookie IG mati/login_required status={status} - "
+                f"ambil cookie baru lalu menu Setup")
+        if any(k in blob for k in ("feedback_required",
+                                   "pleasewaitafewminutes")) \
+                or data.get("spam") is True:
+            raise IGBlocked(f"IG spam/feedback status={status} {msg}")
         if status == 429:
             if lookup:
                 raise IGLookupRateLimit(
@@ -2771,16 +3045,6 @@ class IGWeb:
             raise IGEndpointError(
                 f"csrftoken basi status={status} di {path} "
                 f"(refresh sesi lalu retry, bukan cookie mati)")
-        if any(k in blob for k in ("challenge_required",
-                                   "checkpoint_required",
-                                   "consent_required")):
-            raise IGChallenge(f"IG challenge/checkpoint status={status} "
-                              f"{msg} - buka aplikasi IG, selesaikan "
-                              f"verifikasi manual")
-        if status == 401 or "login_required" in blob:
-            raise IGSessionDead(
-                f"cookie IG mati/login_required status={status} - "
-                f"ambil cookie baru lalu menu Setup")
         if status == 403:
             raise IGBlocked(f"IG 403 di {path}: {msg} "
                             f"(cooldown, bukan vonis cookie mati)")
@@ -2819,6 +3083,10 @@ class IGWeb:
         # _page_diag (path saja yang di-log, tanpa query/nilai).
         self._last_page_status = status
         self._last_final_url = final or url
+        if status == 0:
+            raise IGEndpointError(
+                f"network error buka halaman IG {url} "
+                f"(status=0, bukan HTML sukses)")
         if "/accounts/disabled" in final or \
                 _is_ig_suspend_text(raw[:4000]):
             raise IGSuspended("IG redirect/halaman akun "
@@ -2836,6 +3104,11 @@ class IGWeb:
         if "/accounts/login" in final:
             raise IGSessionDead("IG redirect ke login - cookie mati, "
                                 "ambil cookie baru lalu menu Setup")
+        _low = str(raw or "").lower()
+        if "feedback_required" in _low or \
+                "pleasewaitafewminutes" in _low.replace(" ", ""):
+            raise IGBlocked(
+                f"IG spam/feedback halaman status={status} di {url}")
         if status == 429:
             raise IGLookupRateLimit(
                 f"IG halaman 429 di {url} (lookup, tanpa cooldown)")
@@ -2996,29 +3269,47 @@ class IGWeb:
     def _uid_cache_file(self):
         return _runs_dir() / "user_id_cache.json"
 
+    _UID_TTL = 7 * 86400
+
     def _uid_cached(self, username: str):
         key = username.lower()
-        if key in self._uid_cache:
-            return self._uid_cache[key]
+        now = time.time()
+        ent = self._uid_cache.get(key)
+        if ent is not None:
+            uid, ts = ent if isinstance(ent, tuple) else (ent, now)
+            if str(uid).isdigit() and now - float(ts or 0) < \
+                    self._UID_TTL:
+                return str(uid)
+            self._uid_cache.pop(key, None)
+            return None
         try:
             data = json.loads(
                 self._uid_cache_file().read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                self._uid_cache.update(
-                    {str(k).lower(): str(v) for k, v in data.items()
-                     if str(v).isdigit()})
+                for k, v in data.items():
+                    if isinstance(v, dict):  # format baru {uid,ts}
+                        uid = str(v.get("uid") or "")
+                        ts = float(v.get("ts") or 0)
+                    else:  # format lama "user": "123" tetap terbaca
+                        uid, ts = str(v), now
+                    if uid.isdigit() and now - ts < self._UID_TTL:
+                        self._uid_cache[str(k).lower()] = (uid, ts)
         except Exception:
             pass
-        return self._uid_cache.get(key)
+        ent = self._uid_cache.get(key)
+        return ent[0] if ent else None
 
     def _uid_remember(self, username: str, uid: str) -> None:
         if not str(uid).isdigit():
             return
-        self._uid_cache[username.lower()] = str(uid)
+        self._uid_cache[username.lower()] = (str(uid), time.time())
         try:
             f = self._uid_cache_file()
             f.parent.mkdir(parents=True, exist_ok=True)
-            data = dict(list(self._uid_cache.items())[-500:])
+            data = {}
+            for k, v in list(self._uid_cache.items())[-500:]:
+                u, ts = v if isinstance(v, tuple) else (v, time.time())
+                data[k] = {"uid": str(u), "ts": float(ts)}
             f.write_text(json.dumps(data), encoding="utf-8")
         except Exception:
             pass
@@ -3548,7 +3839,8 @@ class IGWeb:
                 f"GraphQL {friendly} HTTP {status}: "
                 + "; ".join(msgs))
         self._remember_tokens(tok)
-        self._graphql_json_ok += 1
+        if 200 <= status < 300:
+            self._graphql_json_ok += 1
         return data
 
     def follow(self, uid: str, username: str = "",
@@ -3956,6 +4248,7 @@ class IGWeb:
         tracking = self._tracking_token_from_page(raw)
         full_id = self._full_media_id_from_page(raw, str(media_id))
         # 1) GraphQL media-like, varian terbatas
+        spec = []
         for attempt in (0, 1):
             doc_id, friendly, spec = self._discover_like_mutation(
                 raw, force=bool(attempt))
@@ -3964,8 +4257,13 @@ class IGWeb:
                               "ketemu di bundle halaman")
                 break
             answered = False
-            for label, variables in self._like_variable_variants(
-                    spec, str(media_id), full_id, tracking):
+            _variants = self._like_variable_variants(
+                spec, str(media_id), full_id, tracking)
+            if not spec:
+                # v4.0 spec kosong: maks ~3 POST total (2 GraphQL
+                # + 1 REST), bukan 8+3 menembak buta satu tugas.
+                _variants = _variants[:2]
+            for label, variables in _variants:
                 log(f"like graphql varian {label}")
                 try:
                     data = self._graphql(doc_id, friendly, variables,
@@ -3994,15 +4292,18 @@ class IGWeb:
             if answered:
                 break
             self._forget_like_mutation()
-            if attempt == 0 and spec:
-                break  # spec sudah dari bundle; rediscovery percuma
+            if attempt == 0 and (spec or not spec):
+                break  # spec bundle / cap POST spec kosong
         # 2) REST cadangan, id penuh
         viewer = _cookie_value(self.full_cookie, "ds_user_id")
         rest_id = full_id or (f"{media_id}_{viewer}"
                               if viewer else str(media_id))
-        for path in (f"/api/v1/web/likes/{rest_id}/like/",
-                     f"/web/likes/{rest_id}/like/",
-                     f"/api/v1/media/{rest_id}/like/"):
+        _rest_paths = (f"/api/v1/web/likes/{rest_id}/like/",
+                       f"/web/likes/{rest_id}/like/",
+                       f"/api/v1/media/{rest_id}/like/")
+        if not spec:
+            _rest_paths = _rest_paths[:1]
+        for path in _rest_paths:
             try:
                 status, data = self._call(
                     "POST", path, write=True, referer=referer)
@@ -4501,24 +4802,23 @@ class PrWeb:
         return self.call("POST", f"/tasks/{task_id}/cancel", {})
 
     def cancel_verified(self, task_id, retries: int = 4):
-        """Cancel WAJIB terverifikasi (Ajayy 2026-12-26: tugas gagal
-        yang tidak dibatalkan bisa bikin akun tumbal kena banned).
-        Sukses = HTTP 200 ok, ATAU 400 NOT_ACTIVE (terbukti live:
-        cancel ulang tugas yang sudah cancelled balas
-        {"error":"No active task to cancel","code":"NOT_ACTIVE"}).
-        Network/5xx di-retry backoff. Return (ok, detail)."""
+        """Cancel WAJIB terverifikasi. v4.0 sukses HANYA 2xx +
+        ok/success eksplisit, atau NOT_ACTIVE terbukti
+        (2xx/404/409 + teks). 200 {"error":...}/HTML/500
+        NOT_ACTIVE TIDAK terkonfirmasi. Return (ok, detail)."""
         detail = ""
         for attempt in range(1, retries + 1):
             try:
                 status, res = self.cancel(task_id)
             except Exception as e:
                 status, res = 0, {"error": f"network: {e}"}
+            if not isinstance(res, dict):
+                res = {"error": str(res)}
             detail = f"HTTP {status}, {result_text(res)}"
-            if status == 200 and res.get("ok", True):
+            if _pr_response_ok(status, res):
                 log(f"cancel tugas {task_id} TERKONFIRMASI ({detail})")
                 return True, detail
-            if str(res.get("code") or "") == "NOT_ACTIVE" or \
-                    "no active task" in str(res.get("error") or "").lower():
+            if _pr_not_active(status, res):
                 log(f"cancel tugas {task_id} TERKONFIRMASI tidak aktif "
                     f"lagi ({detail})")
                 return True, detail
@@ -4559,6 +4859,8 @@ class PrWeb:
                 return r.status, _parse(r.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as e:
             return e.code, _parse(e.read().decode("utf-8", "replace"))
+        except urllib.error.URLError as e:
+            return 0, {"error": "network", "detail": str(e.reason)}
 
 
 def _reward(task: dict) -> float:
@@ -4721,10 +5023,12 @@ def _find_saved_payout(obj, depth: int = 0):
             hint = " ".join(str(obj.get(k) or "") for k in
                             ("method", "coin", "currency", "network",
                              "type", "name", "label")).lower()
+            _hint_words = set(re.findall(r"[a-z0-9]+", hint))
             for key, meta in WD_METHODS.items():
-                if (meta["coin"].lower() in hint and
-                        meta["network"].lower() in hint) or \
-                        key in hint.replace("-", "_").replace(" ", "_"):
+                if (meta["coin"].lower() in _hint_words and
+                        meta["network"].lower() in _hint_words) or \
+                        (key in _hint_words or
+                         set(key.split("_")) <= _hint_words):
                     if _valid_address(key, addr):
                         return {"method": key, "address": addr}
             # Tanpa hint: tebak format HANYA yang unambiguous
@@ -4754,7 +5058,8 @@ _WD_REJECTED_WORDS = ("rejected", "cancelled", "canceled", "failed",
 # v2.6: status WD server dicek DULU sebelum cooldown lokal.
 # Cache fetch 60 detik; tombol manual memaksa cek segar.
 _WD_SERVER_CACHE = {"ts": 0.0, "saved": None, "info": None,
-                    "entries": [], "reachable": False}
+                    "entries": [], "reachable": False,
+                    "profile": None}
 WD_RECHECK_SEC = 300          # pending/belum terdeteksi: cek ulang 5 mnt
 WD_RECHECK_MAX_SEC = 1800     # backoff belum-terdeteksi maks 30 mnt
 WD_REJECTED_GAP_SEC = 300     # ditolak: jeda 5 mnt, dana balik saldo
@@ -4912,6 +5217,8 @@ def _fetch_wd_server(pr, force: bool = False) -> dict:
     Cache 60 detik kecuali force (tombol manual)."""
     now = time.time()
     if (not force and pr is not None
+            and _WD_SERVER_CACHE.get("profile")
+            == _effective_profile()
             and now - float(_WD_SERVER_CACHE.get("ts") or 0) < 60
             and _WD_SERVER_CACHE.get("ts")):
         return dict(_WD_SERVER_CACHE)
@@ -4945,7 +5252,8 @@ def _fetch_wd_server(pr, force: bool = False) -> dict:
             seen.add(key)
             uniq.append(e)
     result = {"ts": now, "saved": saved, "info": info,
-              "entries": uniq, "reachable": reachable}
+              "entries": uniq, "reachable": reachable,
+              "profile": _effective_profile()}
     _WD_SERVER_CACHE.update(result)
     return dict(result)
 
@@ -5315,12 +5623,14 @@ def _maybe_auto_withdraw_locked(pr, balance, cfg, dry_run,
             f"siap ${_ready['siap']:.4f} (ledger, bukan vonis) — "
             f"tetap submit saldo total ${balance:.4f}, server vonis")
     candidates = []
-    if saved:
-        candidates.append((saved["method"], saved["address"],
-                           "tersimpan di akun"))
+    # v4.0 alamat manual user TIDAK dikalahkan tebakan saved payout.
     if cfg["address"]:
         candidates.append((cfg["method"], cfg["address"],
                            "config manual"))
+    if saved:
+        candidates.append((saved["method"], saved["address"],
+                           "tersimpan di akun (tebakan, belum "
+                           "terverifikasi)"))
     if not candidates:
         log("auto-WD: saldo cukup tapi tidak ada metode payout "
             "tersimpan di akun dan alamat manual kosong — atur di "
@@ -5350,11 +5660,13 @@ def _maybe_auto_withdraw_locked(pr, balance, cfg, dry_run,
     amount = _wd_amount(balance)
     if amount < meta["min"]:
         return "below"
-    log(f"auto-WD: saldo ${balance:.4f} >= ambang ${threshold:.2f}, "
+    log(f"auto-WD (endpoint submit belum terverifikasi): saldo "
+        f"${balance:.4f} >= ambang ${threshold:.2f}, "
         f"metode {meta['label']} ({source}) ke {_mask_addr(address)}, "
         f"jumlah ${amount:.2f}, fee ${meta['fee']:.2f}")
     if dry_run:
-        log("auto-WD DRY-RUN: tidak submit apa pun. Payload yang akan "
+        log("auto-WD DRY-RUN (endpoint belum terverifikasi): "
+            "tidak submit apa pun. Payload yang akan "
             f"dikirim: method={method} coin={meta['coin']} "
             f"network={meta['network']} "
             f"address={_mask_addr(address)} amount={amount:.2f}")
@@ -5369,16 +5681,32 @@ def _maybe_auto_withdraw_locked(pr, balance, cfg, dry_run,
         if not isinstance(res, dict):
             res = {"error": str(res)}
         last = f"HTTP {status}, {result_text(res)}"
-        if status in (404, 405, 501) or any(k in last.lower() for k in
+        _biz = any(k in last.lower() for k in
+                   ("wallet not found", "insufficient",
+                    "invalid address", "minimum", "2fa",
+                    "email", "pending", "already", "not enough",
+                    "low balance", "too small", "below min"))
+        if not _biz and (status in (404, 405, 501) or any(
+                k in last.lower() for k in
                 ("route not found", "endpoint not found",
                  "unknown endpoint", "no such route",
                  "method not allowed", "cannot post",
-                 "not found", "no route")):
-            continue  # endpoint bukan ini, belum ada yang tersubmit
+                 "no route"))):
+            continue  # route bukan ini; respons bisnis berhenti
         # Respons pertama non-404/405 = berhenti, jangan coba lain
         # (request mungkin sudah tercatat; anti dobel-submit).
-        if status in (200, 201) and res.get("ok", True) and \
-                not res.get("error"):
+        _wd_id = _extract_wd_id(res)
+        _wd_code = str(res.get("code") or
+                       res.get("status") or "").lower()
+        _wd_evidence = bool(
+            status in (200, 201, 202) and not res.get("error")
+            and res.get("ok") is not False
+            and res.get("success") is not False
+            and (_wd_id or _wd_code in
+                 ("pending", "processing", "queued", "on_hold",
+                  "security_hold", "in_progress", "waiting",
+                  "in_review", "created", "submitted")))
+        if _wd_evidence:
             st = load_state()
             # v2.6: simpan id WD buat pencocokan paid/ditolak,
             # TANPA cooldown 24 jam — pending + cek server
@@ -5399,12 +5727,22 @@ def _maybe_auto_withdraw_locked(pr, balance, cfg, dry_run,
                     "address_masked": _mask_addr(address),
                     "source": source, "detail": last})
             _wd_record("submitted", last, now + WD_RECHECK_SEC)
-            log(f"auto-WD TERKIRIM ${amount:.2f} {meta['label']} ke "
+            log(f"auto-WD TERKIRIM (bukti id/status server; "
+                f"endpoint belum terverifikasi) ${amount:.2f} "
+                f"{meta['label']} ke "
                 f"{_mask_addr(address)}. Security hold 5 menit lalu "
                 f"antre payout; status paid dicek ke server tiap "
                 f"5 menit, bukan cooldown 24 jam.")
             return "submitted"
-        kind, cooldown, blocked_msg = _classify_wd_failure(status, res)
+        if status in (200, 201, 202):
+            # 2xx tanpa bukti id/status pending ({} / success:false
+            # / ok polos): BUKAN terkirim, status tidak tahu,
+            # anti dobel, jangan POST kandidat berikut.
+            kind, cooldown, blocked_msg = "unknown", 300, None
+            last += " (2xx tanpa bukti WD, belum terverifikasi)"
+        else:
+            kind, cooldown, blocked_msg = _classify_wd_failure(
+                status, res)
         st = load_state()
         if blocked_msg:
             st["wd_blocked"] = f"{blocked_msg} ({last})"
@@ -5853,12 +6191,35 @@ def _is_slot_gone_error(status: int, err: str) -> bool:
          "full", "limit reached", "exhausted"))
 
 
+def _history_item_age(item: dict):
+    """Umur detik dari started/created/updated, None tidak tahu."""
+    nodes = [item] + [item[k] for k in ("task", "assignment", "meta")
+                      if isinstance(item.get(k), dict)]
+    for node in nodes:
+        for k in ("started_at", "created_at", "updated_at",
+                  "assigned_at", "ts", "timestamp"):
+            v = node.get(k)
+            if v is None or v == "":
+                continue
+            try:
+                if isinstance(v, (int, float)) or str(
+                        v).strip().replace(".", "", 1).isdigit():
+                    ts = float(v)
+                    if ts > 1e12:
+                        ts /= 1000.0
+                else:
+                    ts = datetime.fromisoformat(
+                        str(v).replace("Z", "+00:00")).timestamp()
+                return max(0.0, time.time() - ts)
+            except Exception:
+                continue
+    return None
+
+
 def _server_active_task_ids(pr: "PrWeb") -> list:
-    """Id tugas in_progress akun ini menurut server (history),
-    bukan cuma catatan lokal. Tugas dari web manual/APK/run lama
-    sebelum config hilang tidak tercatat lokal tapi tetap
-    ngeblokir start. [] = tidak ketemu / history tidak terbaca."""
-    ids = []
+    """[(id, umur_detik|None)] tugas in_progress menurut server.
+    Id tugas didahulukan dari id completion."""
+    out, seen = [], set()
     for kwargs in ({"status": "in_progress", "limit": 20},
                    {"limit": 100}):
         try:
@@ -5868,28 +6229,45 @@ def _server_active_task_ids(pr: "PrWeb") -> list:
         for item in _extract_history_items(hist):
             if _task_status_text(item) not in _ACTIVE_STATUS:
                 continue
-            tid = item.get("id") or item.get("task_id") or \
-                item.get("order_id") or item.get("assignment_id")
+            tid = item.get("task_id") or \
+                item.get("assignment_id") or item.get("order_id")
             if tid is None and isinstance(item.get("task"), dict):
                 tid = item["task"].get("id")
-            if tid is not None and tid not in ids:
-                ids.append(tid)
-        if ids:
+            if tid is None:
+                tid = item.get("id")
+            if tid is not None and str(tid) not in seen:
+                seen.add(str(tid))
+                out.append((tid, _history_item_age(item)))
+        if out:
             break
-    return ids
+    return out
 
 
 def _free_server_active_slot(pr: "PrWeb", st: dict) -> tuple:
-    """Bebaskan slot: cari tugas aktif di server lalu cancel
-    terverifikasi. Return (bebas, ketemu). ketemu=False artinya
-    id aktif tidak ada di history -> cancel manual di my tasks,
-    jangan loop gagal."""
-    ids = _server_active_task_ids(pr)
-    if not ids:
+    """Bebaskan slot HANYA tugas terbukti milik bot (pending/
+    active lokal) atau cukup tua >10 menit. Tugas manual web /
+    runner lain yang masih muda TIDAK dibatalkan membabi buta.
+    Return (bebas, ketemu)."""
+    items = _server_active_task_ids(pr)
+    if not items:
         return False, False
-    for tid in ids:
-        log(f"tugas aktif nyangkut di server id={tid} -> "
-            f"cancel terverifikasi dulu")
+    lokal = {str(t) for t in _pending_cancel_ids(st)}
+    eligible = [(tid, age) for tid, age in items
+                if str(tid) in lokal
+                or (age is not None and age > 600)]
+    if not eligible:
+        log("tugas aktif di server "
+            + ", ".join(str(t) for t, _a in items)
+            + " belum terbukti milik bot / belum >10 menit — "
+              "TIDAK dibatalkan bot; kalau itu tugas manual/"
+              "runner lain biarkan, kalau nyangkut cancel manual "
+              "di my tasks")
+        return False, True
+    for tid, age in eligible:
+        log(f"tugas aktif nyangkut milik bot id={tid}"
+            + (f" umur {int(age)}s" if age is not None else
+               " (tercatat lokal)")
+            + " -> cancel terverifikasi dulu")
         if not _cancel_or_record(pr, st, tid,
                                  "active task nyangkut di server"):
             return False, True
@@ -5927,13 +6305,22 @@ def _blacklist_token_task(st: dict, task_id,
     save_state(st)
 
 
+def _streak_decayed(st: dict, count_key: str, ts_key: str) -> int:
+    """Streak lama >24 jam dianggap 0 (decay v4.0)."""
+    n = int(st.get(count_key) or 0)
+    ts = float(st.get(ts_key) or 0)
+    if n and ts and time.time() - ts > 86400:
+        return 0
+    return n
+
+
 def _record_token_missing(st: dict,
                           kind: str = "token dtsg hilang") -> float:
-    """Rem error identik: streak token_missing/endpoint_html
-    (satu rem bersama). Return wait detik (5 menit, streak >=3
-    = 30 menit + log jujur)."""
-    n = int(st.get("token_missing_streak") or 0) + 1
+    """Rem error identik + decay 24 jam. Return wait detik."""
+    n = _streak_decayed(st, "token_missing_streak",
+                        "token_missing_last_ts") + 1
     st["token_missing_streak"] = n
+    st["token_missing_last_ts"] = time.time()
     save_state(st)
     if n >= 3:
         log(f"{kind} {n}x beruntun: cooldown 30 menit, "
@@ -5944,9 +6331,36 @@ def _record_token_missing(st: dict,
 
 
 def _clear_token_missing(st: dict) -> None:
-    if st.get("token_missing_streak"):
+    if st.get("token_missing_streak") or \
+            st.get("token_missing_last_ts"):
         st["token_missing_streak"] = 0
+        st.pop("token_missing_last_ts", None)
         save_state(st)
+
+
+def _generic_blacklisted(st: dict, task_id, target: str = "") -> bool:
+    bl = st.get("generic_blacklist") or {}
+    exp = float(bl.get(_token_blacklist_key(task_id, target)) or 0)
+    return exp > time.time()
+
+
+def _record_generic_failure(st: dict, task_id,
+                            target: str = "") -> int:
+    """Counter gagal generik pre-resolve per tugas; 3x =
+    blacklist sementara 45 menit (bukan diulang tiap 60 dtk)."""
+    key = _token_blacklist_key(task_id, target)
+    counts = dict(st.get("generic_fail_counts") or {})
+    n = int(counts.get(key) or 0) + 1
+    counts[key] = n
+    st["generic_fail_counts"] = counts
+    if n >= 3:
+        bl = {k: v for k, v in
+              (st.get("generic_blacklist") or {}).items()
+              if float(v or 0) > time.time()}
+        bl[key] = time.time() + 45 * 60
+        st["generic_blacklist"] = bl
+    save_state(st)
+    return n
 
 
 # ------------------------------------------------- brutal + awet
@@ -6105,8 +6519,12 @@ def _budget_line(st: dict) -> str:
     f = _action_budget(st, "follow")
     l = _action_budget(st, "like")
     _, _, label = _ramp_caps(st)
+    override = (" [override sadar risiko: cap maks bot 65 > "
+                "batas server 50/jam, fetch bisa kosong kena "
+                "jeda server]"
+                if FOLLOW_HOURLY_CAP > 50 else "")
     return (f"follow {f['used']}/{f['cap']} jam ini, "
-            f"like {l['used']}/{l['cap']} ({label})")
+            f"like {l['used']}/{l['cap']} ({label}){override}")
 
 
 ACTION_MODES = ("mix", "follow", "like")
@@ -6395,7 +6813,7 @@ def _record_follow(st: dict, kind: str) -> None:
     stats = st.get("follow_stats") or {}
     stats[kind] = int(stats.get(kind) or 0) + 1
     st["follow_stats"] = stats
-    if kind in ("ok", "private"):
+    if kind in ("ok", "private", "posted"):
         st["follow_log"] = [float(t) for t in
                             (st.get("follow_log") or [])
                             if now - float(t) < 3600] + [now]
@@ -6475,7 +6893,9 @@ def _no_tasks_reason(bd: dict, mode: str, tanpa_like_eff: bool,
     if _LAST_TASK_META.get("jeda_detik"):
         base = "jeda server IG (batas per jam), bukan tugas habis"
     elif total == 0:
-        base = "server bilang 0 tugas IG semua kategori (habis beneran)"
+        base = ("server balas 0 tugas IG buat akun ini (belum "
+                "terbukti habis; bisa jeda/eligibility server, "
+                "timing antrean, atau parameter beda dari web)")
     elif mode in ("follow", "like"):
         base = (f"mode {_action_mode_label(mode)}: tugas "
                 f"{mode} kosong, kategori lain ada "
@@ -6500,61 +6920,52 @@ def _no_tasks_reason(bd: dict, mode: str, tanpa_like_eff: bool,
     return base + (f"; {meta}" if meta else "")
 
 
+_META_JEDA_KEYS = ("retry_after", "retryafter", "cooldown",
+                   "cooldown_seconds", "wait_seconds", "wait",
+                   "jeda", "jeda_detik", "seconds_left",
+                   "reset_in", "available_in")
+_META_JEDA_MIN_KEYS = ("retry_after_min", "cooldown_minutes",
+                       "wait_minutes", "jeda_menit")
+_META_LIMIT_KEYS = ("hourly_limit", "limit_per_hour",
+                    "batas_per_jam", "hour_limit", "cap")
+_META_PLAT_KEYS = ("platformcounts", "platform_counts",
+                   "platforms", "counts_by_platform")
+_META_NODES = ("meta", "metadata", "limits", "cooldown",
+               "rate_limit", "eligibility")
+
+
 def _server_task_meta(data) -> dict:
-    """v2.7: baca sinyal server apa adanya dari respons
-    tasks/available — jeda/cooldown/retry + hitungan platform
-    lain — biar bot tidak memvonis 'tugas habis' saat web
-    bilang jeda batas per jam / platform lain ramai.
-    Bentuk tidak dikenal = meta kosong, bukan tebakan."""
+    """Sinyal jeda/limit/platform HANYA field terpetakan di level
+    atas / node meta. v4.0 TIDAK walk isi tasks (wait di dalam
+    tugas bukan jeda server)."""
     meta: dict = {"jeda_detik": 0, "batas": None, "platform": {}}
-    plats = ("instagram", "youtube", "x", "twitter",
-             "max", "github", "telegram", "surf", "jelajah",
-             "ok", "reddit", "whatsapp")
-
-    def walk(obj, depth=0):
-        if depth > 5:
-            return
-        if isinstance(obj, dict):
-            for k, v in obj.items():
-                kl = str(k).lower()
-                if kl in ("retry_after", "retryafter",
-                          "cooldown", "cooldown_seconds",
-                          "wait_seconds", "wait", "jeda",
-                          "jeda_detik", "seconds_left",
-                          "reset_in", "available_in"):
-                    n = _fnum(v)
-                    if n and n > meta["jeda_detik"]:
-                        meta["jeda_detik"] = int(n)
-                elif kl in ("retry_after_min", "cooldown_minutes",
-                            "wait_minutes", "jeda_menit"):
-                    n = _fnum(v)
-                    if n and n * 60 > meta["jeda_detik"]:
-                        meta["jeda_detik"] = int(n * 60)
-                elif kl in ("hourly_limit", "limit_per_hour",
-                            "batas_per_jam", "hour_limit", "cap"):
-                    n = _fnum(v)
-                    if n:
-                        meta["batas"] = int(n)
-                elif kl in ("platformcounts", "platform_counts",
-                            "platforms", "counts_by_platform") \
-                        and isinstance(v, dict):
-                    for pk, pv in v.items():
-                        n = _fnum(pv if not isinstance(pv, dict)
-                                  else (pv.get("available")
-                                        or pv.get("count")
-                                        or pv.get("total")))
-                        if n is not None:
-                            meta["platform"][str(pk)] = int(n)
-                elif kl in plats and _fnum(v) is not None \
-                        and depth <= 2:
-                    meta["platform"].setdefault(kl, int(_fnum(v)))
-                walk(v, depth + 1)
-        elif isinstance(obj, list):
-            for v in obj[:20]:
-                walk(v, depth + 1)
-
-    if isinstance(data, dict):
-        walk(data)
+    if not isinstance(data, dict):
+        return meta
+    sources = [data] + [data[k] for k in _META_NODES
+                        if isinstance(data.get(k), dict)]
+    for src in sources:
+        for k, v in src.items():
+            kl = str(k).lower()
+            if kl in _META_JEDA_KEYS:
+                n = _fnum(v)
+                if n and n > meta["jeda_detik"]:
+                    meta["jeda_detik"] = int(n)
+            elif kl in _META_JEDA_MIN_KEYS:
+                n = _fnum(v)
+                if n and n * 60 > meta["jeda_detik"]:
+                    meta["jeda_detik"] = int(n * 60)
+            elif kl in _META_LIMIT_KEYS:
+                n = _fnum(v)
+                if n:
+                    meta["batas"] = int(n)
+            elif kl in _META_PLAT_KEYS and isinstance(v, dict):
+                for pk, pv in v.items():
+                    n = _fnum(pv if not isinstance(pv, dict)
+                              else (pv.get("available")
+                                    or pv.get("count")
+                                    or pv.get("total")))
+                    if n is not None:
+                        meta["platform"][str(pk)] = int(n)
     return meta
 
 
@@ -6576,31 +6987,78 @@ def _task_meta_text(meta: dict) -> str:
     return "; ".join(parts)
 
 
+_LAST_FETCH_INFO: dict = {"status": 0, "action": None, "raw": 0,
+                          "keys": [], "meta_keys": [],
+                          "action_counts": {}, "retry_after": 0,
+                          "outcome": ""}
+
+
 def _fetch_available(pr, action: str | None = None,
                      page: int = 50, max_tasks: int = 200,
                      platform: str = "instagram"):
-    """Fetch tugas tersedia dengan pagination offset + dedupe id.
-    Dulu cuma 50 pertama urut reward: follow bisa ketutup
-    like/comment reward besar di halaman pertama, bot vonis
-    'tidak ada follow' padahal tugas ada. Return (status, tasks,
-    action_counts). Berhenti kalau halaman < page, id berulang
-    (server abaikan offset), atau max_tasks tercapai."""
+    """Fetch tugas + pagination/dedupe. v4.0: 401/403 auth error,
+    429 hormati Retry-After, 4xx lain error (BUKAN kosong),
+    meta per-fetch dibersihkan, fetch kosong di-log mentah
+    (jam/action/HTTP/raw/kunci, tanpa nilai rahasia)."""
     tasks, seen, counts, status = [], set(), {}, 0
     offset = 0
+    _LAST_TASK_META.clear()
+    _LAST_TASK_META.update({"jeda_detik": 0, "batas": None,
+                            "platform": {}})
+    _LAST_FETCH_INFO.update(status=0, action=action, raw=0,
+                            keys=[], meta_keys=[],
+                            action_counts={}, retry_after=0,
+                            outcome="")
     while len(tasks) < max_tasks:
         status, data = pr.available(action, limit=page, offset=offset,
                                     platform=platform)
-        if status == 0 or status >= 500:
-            return status, tasks, counts
+        if not isinstance(data, dict):
+            data = {"error": str(data)}
+        meta = _server_task_meta(data)
+        _LAST_TASK_META.clear()
+        _LAST_TASK_META.update(meta)
         if isinstance(data.get("actionCounts"), dict):
             counts = data["actionCounts"]
-        _m = _server_task_meta(data)
-        if _m["jeda_detik"] or _m["platform"] or _m["batas"]:
-            _LAST_TASK_META.clear()
-            _LAST_TASK_META.update(_m)
-        batch = data.get("tasks") or []
+        batch = data.get("tasks") if isinstance(
+            data.get("tasks"), list) else []
+        meta_node = data.get("meta") if isinstance(
+            data.get("meta"), dict) else {}
+        retry = int(_fnum(data.get("retry_after")) or
+                    meta["jeda_detik"] or 0)
+        _LAST_FETCH_INFO.update(
+            status=status, action=action, raw=len(batch),
+            keys=sorted(str(k) for k in data.keys())[:20],
+            meta_keys=sorted(str(k) for k in meta_node.keys())[:20],
+            action_counts=dict(counts), retry_after=retry)
+        bisnis_error = bool(data.get("error")) or \
+            data.get("success") is False
+        if status == 0 or status >= 400 or bisnis_error:
+            _LAST_FETCH_INFO["outcome"] = (
+                "auth" if status in (401, 403) else
+                "rate" if status == 429 else
+                "network" if status == 0 or status >= 500 else
+                "http")
+            log(f"fetch tugas ERROR {datetime.now():%H:%M:%S} "
+                f"action={action or 'semua'} platform={platform} "
+                f"HTTP {status} raw={len(batch)} "
+                f"kunci={_LAST_FETCH_INFO['keys']} "
+                f"meta_kunci={_LAST_FETCH_INFO['meta_keys']} "
+                f"actionCounts={counts} "
+                f"retry_after={retry or '-'} "
+                f"error={_pr_error_text(data)[:80]}")
+            return status, tasks, counts
+        if not batch:
+            log(f"fetch kosong mentah {datetime.now():%H:%M:%S} "
+                f"action={action or 'semua'} platform={platform} "
+                f"HTTP {status} raw=0 "
+                f"kunci={_LAST_FETCH_INFO['keys']} "
+                f"meta_kunci={_LAST_FETCH_INFO['meta_keys']} "
+                f"actionCounts={counts} "
+                f"budget_override=cap65>server50")
         new = 0
         for t in batch:
+            if not isinstance(t, dict):
+                continue
             tid = t.get("id")
             if tid in seen:
                 continue
@@ -6613,6 +7071,30 @@ def _fetch_available(pr, action: str | None = None,
     return status, tasks, counts
 
 
+def _fetch_error_outcome(status):
+    """Outcome jujur buat fetch error, None kalau fetch sehat."""
+    outcome = _LAST_FETCH_INFO.get("outcome") or ""
+    if not outcome and 200 <= int(status or 0) < 300:
+        return None
+    if outcome == "auth" or status in (401, 403):
+        log(f"pr.social menolak token/sesi (HTTP {status} fetch "
+            f"tugas) — ini auth error, BUKAN tugas habis. "
+            f"Setup ulang token pr.social, jangan tunggu kosong.")
+        return 1, "pr_auth", 0.0, 0.0
+    if outcome == "rate" or status == 429:
+        wait = float(_LAST_FETCH_INFO.get("retry_after") or 60)
+        wait = max(5.0, min(wait, 3600.0))
+        log(f"pr.social fetch 429 rate-limit, hormati "
+            f"Retry-After {int(wait)} detik")
+        return 2, "hourly_limit", 0.0, wait
+    if outcome == "network" or status == 0 or \
+            int(status or 0) >= 500:
+        log(f"pr.social tidak terjangkau (HTTP {status})")
+        return 2, "network", 0.0, 60.0
+    log(f"fetch tugas gagal HTTP {status} (bukan kosong), "
+        f"tunggu 60 detik")
+    return 2, "failed", 0.0, 60.0
+
 
 def _lookup_backoff_left(st: dict) -> float:
     return max(0.0, float(st.get("lookup_backoff_until") or 0)
@@ -6623,8 +7105,10 @@ def _record_lookup_429(st: dict) -> float:
     """429 lookup: backoff bertingkat 2/3/5 menit. Selama backoff
     follow tidak diambil (Mix alih like), jadi slot tidak
     terbakar cancel beruntun seperti live 2026-12-27."""
-    n = int(st.get("lookup_429_count") or 0) + 1
+    n = _streak_decayed(st, "lookup_429_count",
+                        "lookup_429_last_ts") + 1
     st["lookup_429_count"] = n
+    st["lookup_429_last_ts"] = time.time()
     wait = (120.0, 180.0, 300.0)[min(n - 1, 2)]
     st["lookup_backoff_until"] = time.time() + wait
     save_state(st)
@@ -6635,6 +7119,7 @@ def _clear_lookup_429(st: dict) -> None:
     if st.get("lookup_429_count") or st.get("lookup_backoff_until"):
         st["lookup_429_count"] = 0
         st["lookup_backoff_until"] = 0
+        st.pop("lookup_429_last_ts", None)
         save_state(st)
 
 
@@ -6647,6 +7132,7 @@ def _run_one_ig_detail(action_want: str,
     auto/run-loop untuk memutuskan tunggu/lanjut/berhenti tanpa
     menebak dari rc saja. Semua kegagalan setelah start tetap
     cancel terverifikasi (perilaku lama tidak berubah)."""
+    _lock_run_profile()
     pr = PrWeb()
     st = load_state()
     # Tugas nyangkut run sebelumnya dibersihkan DULU, sebelum apa pun:
@@ -6792,9 +7278,9 @@ def _run_one_ig_detail(action_want: str,
     else:
         want = "follow"  # Mix: follow dulu, kosong baru cek semua
     _astatus, raw_tasks, counts = _fetch_available(pr, want)
-    if _astatus == 0 or _astatus >= 500:
-        log(f"pr.social tidak terjangkau (HTTP {_astatus})")
-        return 2, "network", 0.0, 60.0
+    _fe = _fetch_error_outcome(_astatus)
+    if _fe:
+        return _fe
     bd = _task_breakdown(raw_tasks, counts)
     tasks = [t for t in raw_tasks
              if _norm_action(t) in ("follow", "like")]
@@ -6803,9 +7289,9 @@ def _run_one_ig_detail(action_want: str,
         # breakdown jujur (tugas ada di kategori apa) + fallback
         # Mix. Mode only tetap hanya ambil aksinya sendiri.
         _astatus, raw_tasks, counts = _fetch_available(pr, None)
-        if _astatus == 0 or _astatus >= 500:
-            log(f"pr.social tidak terjangkau (HTTP {_astatus})")
-            return 2, "network", 0.0, 60.0
+        _fe = _fetch_error_outcome(_astatus)
+        if _fe:
+            return _fe
         bd = _task_breakdown(raw_tasks, counts)
         tasks = [t for t in raw_tasks
                  if _norm_action(t) in ("follow", "like")]
@@ -6852,17 +7338,25 @@ def _run_one_ig_detail(action_want: str,
                 f"like di menu 10. Setting tidak diubah otomatis.")
         else:
             log("tidak ada tugas IG yang bisa diambil saat ini")
-        # v3.2: alasan kosong eksplisit + cek ulang 60-120 dtk.
-        # Dulu tidur buta 600 dtk / jeda server penuh: tugas baru
-        # atau jeda selesai di tengah tidak ketahuan, log bilang
-        # "habis" padahal web ramai.
+        # v4.0 poll kosong murni 20-30 dtk (ritme tugas muncul
+        # ~30 dtk); jeda server terbaca dihormati penuh.
         global _LAST_NO_TASKS_REASON
         _LAST_NO_TASKS_REASON = _no_tasks_reason(
             bd, mode, tanpa_like_eff, follow_capped,
             like_capped, like_only)
-        log(f"kosong beralasan: {_LAST_NO_TASKS_REASON}; "
-            f"cek ulang 60-120 detik")
-        return 2, "no_tasks", 0.0, random.uniform(60.0, 120.0)
+        _jeda_server = int(_LAST_TASK_META.get("jeda_detik") or 0)
+        if _jeda_server:
+            _wait = float(max(20, min(_jeda_server, 3600)))
+        elif total == 0:
+            _wait = random.uniform(20.0, 30.0)
+        else:
+            _wait = random.uniform(30.0, 60.0)
+        _override = ("; budget follow bot 65/jam override sadar "
+                     "risiko di atas batas server 50/jam"
+                     if bf["used"] >= 50 else "")
+        log(f"kosong beralasan: {_LAST_NO_TASKS_REASON}"
+            f"{_override}; cek ulang {int(_wait)} detik")
+        return 2, "no_tasks", 0.0, _wait
     # FOLLOW dulu (terbukti lolos via GraphQL); like hanya kalau
     # follow kosong — endpoint like mati di lapangan, cancel memang
     # terkonfirmasi tapi buang slot+waktu. Di dalam aksi yang sama:
@@ -6873,11 +7367,12 @@ def _run_one_ig_detail(action_want: str,
     # langsung coba kandidat berikutnya (maks 3), bukan pulang
     # tangan kosong menunggu jeda antar tugas.
     task = task_id = action = started = None
+    _start_ok = False
     pre_html = pre_uid = pre_target = None
     cand_list = ([t for t in tasks
-                  if _norm_action(t) == "follow"][:5]
+                  if _norm_action(t) == "follow"][:12]
                  + [t for t in tasks
-                    if _norm_action(t) == "like"][:3])
+                    if _norm_action(t) == "like"][:8])
     # v3.5: tugas blacklist token tidak dipilih lagi (45 menit).
     _bl_before = len(cand_list)
     cand_list = [t for t in cand_list
@@ -6897,6 +7392,18 @@ def _run_one_ig_detail(action_want: str,
     if len(cand_list) < _bl_before:
         log(f"{_bl_before - len(cand_list)} kandidat di-skip "
             f"blacklist token/endpoint sementara")
+    _gen_before = len(cand_list)
+    cand_list = [t for t in cand_list
+                 if not _generic_blacklisted(
+                     st, t.get("id"),
+                     target_username_safe(_task_url(t) or ""))]
+    if _gen_before and not cand_list:
+        log("semua kandidat lagi blacklist gagal generik "
+            "pre-resolve (3x), slot tidak terbakar")
+        return 2, "failed", 0.0, 60.0
+    if len(cand_list) < _gen_before:
+        log(f"{_gen_before - len(cand_list)} kandidat di-skip "
+            f"blacklist gagal generik sementara")
     lookup_failures = 0
     token_failures = 0
     invalid_failures = 0
@@ -6970,9 +7477,13 @@ def _run_one_ig_detail(action_want: str,
                                  f"IG block/challenge: {e}")
                     return 3, "blocked", 0.0, cd
                 except Exception as e:
+                    _gn = _record_generic_failure(
+                        st, task_id, pre_target)
                     log(f"pre-resolve @{pre_target} gagal "
                         f"({type(e).__name__}: {e}), skip kandidat "
-                        f"tanpa start/cancel")
+                        f"tanpa start/cancel (gagal generik "
+                        f"{_gn}x" + (", blacklist sementara 45 "
+                        "menit" if _gn >= 3 else "") + ")")
                     continue
         # v3.5 GATE TOKEN sebelum start (follow + like, termasuk
         # user_id dari cache): halaman target -> cache sesi ->
@@ -7014,6 +7525,13 @@ def _run_one_ig_detail(action_want: str,
                 f"(slot tidak terbakar) -> cooldown "
                 f"{int(cd // 60)} menit")
             return 3, "blocked", 0.0, cd
+        except Exception as e:
+            _gn = _record_generic_failure(st, task_id,
+                                          _gate_target or "")
+            log(f"gate token gagal generik tugas {task_id} "
+                f"({type(e).__name__}: {e}), skip tanpa start "
+                f"(gagal generik {_gn}x)")
+            continue
         if not _already_pre and not _gate_ok:
             token_failures += 1
             _blacklist_token_task(st, task_id, _gate_target or "")
@@ -7041,7 +7559,8 @@ def _run_one_ig_detail(action_want: str,
             set_cooldown(st, mins * 60, "pr.social hourly limit")
             log(f"HOURLY_LIMIT, cooldown {mins} menit")
             return 2, "hourly_limit", 0.0, float(mins) * 60
-        if status == 200 and started.get("ok", True):
+        if _pr_response_ok(status, started, allow_task=True):
+            _start_ok = True
             break
         err = str(started.get("error") or "")
         ledger({"event": "web_start_failed", "task_id": task_id,
@@ -7087,8 +7606,7 @@ def _run_one_ig_detail(action_want: str,
         log(f"start gagal HTTP {status}: {err}")
         return 2, ("network" if status == 0 or status >= 500
                    else "failed"), 0.0, 60.0
-    if not started or not (isinstance(started, dict)
-                           and started.get("ok", True)):
+    if not _start_ok:
         if token_failures and not lookup_failures:
             wait = _record_token_missing(st)
             log(f"semua kandidat kena token dtsg hilang "
@@ -7149,6 +7667,14 @@ def _run_one_ig_detail(action_want: str,
                 with spinner(f"follow @{target}..."):
                     res = ig.follow(uid, username=target,
                                     profile_html=html)
+                # v4.0 budget tercatat sesudah POST diterima,
+                # walau verifikasi sesudahnya gagal.
+                _fs0 = res.get("friendship_status") or {}
+                _record_follow(
+                    st, "private" if _fs0.get("outgoing_request")
+                    and not _fs0.get("following") else
+                    ("ok" if _fs0.get("following") else "posted"))
+                _clear_token_missing(st)
                 time.sleep(_post_action_wait())
                 # HTML profil tidak memuat followed_by_viewer dan
                 # friendships/show redirect HTML: verifikasi utama
@@ -7163,12 +7689,10 @@ def _run_one_ig_detail(action_want: str,
                         ig.profile_outgoing(target) is True
                 if not ok:
                     raise RuntimeError("follow belum terverifikasi")
-                _record_follow(st, "private" if fs.get(
-                    "outgoing_request") and not fs.get("following")
-                    else "ok")
             else:
                 _record_follow(st, "already")
             _clear_lookup_429(st)
+            _clear_token_missing(st)
             log(f"follow @{target} terverifikasi" + (" (sudah follow sebelumnya)" if already else ""))
         else:
             media_id = ig.media_id_from_url(url)
@@ -7189,6 +7713,8 @@ def _run_one_ig_detail(action_want: str,
                 with spinner("like postingan..."):
                     res = ig.like(media_id, referer=url,
                                   page_html=post_html)
+                _record_like(st, "ok")  # budget sesudah POST
+                _clear_token_missing(st)
                 time.sleep(_post_action_wait())
                 try:
                     ok = bool(ig.media_info(
@@ -7198,7 +7724,10 @@ def _run_one_ig_detail(action_want: str,
                     ok = True  # POST lolos; verifikasi lookup 429 saja
                 if not ok:
                     raise RuntimeError("like belum terverifikasi")
-            _record_like(st, "already" if already else "ok")
+            if already:
+                _record_like(st, "already")
+            _clear_lookup_429(st)
+            _clear_token_missing(st)
             log("like terverifikasi" + (" (sudah like sebelumnya)" if already else ""))
     except IGLookupRateLimit as e:
         # 429 lookup: bukan block akun, tapi WAJIB backoff lookup
@@ -7274,15 +7803,14 @@ def _run_one_ig_detail(action_want: str,
             raise
         return 2, "network", 0.0, 60.0
     log(f"api-check: HTTP {status}, {result_text(res)}")
-    code = str(res.get("code") or res.get("status") or "")
-    if status == 200 and code not in ("rejected", "failed",
-                                      "cancelled", "canceled") and \
-            (res.get("ok") or code in
-             ("queued", "on_check", "approved", "success")):
+    code = str(res.get("code") or res.get("status") or "").lower()
+    if code not in ("rejected", "failed", "cancelled",
+                    "canceled") and _pr_response_ok(status, res):
         _clear_active(st, task_id)
         ledger({"event": "web_checked", "task_id": task_id,
                 "action": action, "reward": task_reward,
                 "already": already, "result": res})
+        _clear_token_missing(st)
         log("tugas terkirim verifikasi (review/queued). "
             "Jangan unfollow/unlike.")
         return 0, "success", task_reward, 0.0
@@ -7294,7 +7822,7 @@ def _run_one_ig_detail(action_want: str,
             if proof:
                 s2, r2 = pr.submit_proof(task_id, proof)
                 log(f"kirim proof: HTTP {s2}, {result_text(r2)}")
-                if s2 == 200:
+                if _pr_response_ok(s2, r2):
                     ledger({"event": "web_proof_submitted",
                             "task_id": task_id, "action": action,
                             "reward": task_reward, "proof": proof.name,
@@ -7556,6 +8084,7 @@ def _wd_checkpoint(force: bool = False) -> None:
 def cmd_run_loop(args) -> int:
     """Loop berbatas: maks N tugas, jeda acak --jeda antar tugas,
     STOP saat IG block / cookie mati / tugas habis / cooldown."""
+    _lock_run_profile(force=True)
     lo, hi = getattr(args, "jeda", (120, 240)) or (120, 240)
     global _JEDA_LO
     _JEDA_LO = lo
@@ -7590,6 +8119,10 @@ def cmd_run_loop(args) -> int:
             break
         elif outcome == "cookie_dead":
             log("STOP loop: cookie IG mati, Setup ulang cookie baru")
+            break
+        elif outcome == "pr_auth":
+            log("STOP loop: token/sesi pr.social ditolak "
+                "(auth error fetch), Setup ulang token")
             break
         elif outcome in ("blocked", "cooldown", "hourly_limit"):
             log(f"STOP loop: {outcome} (cooldown {int(wait)}s); "
@@ -7651,7 +8184,7 @@ def _write_worker_state(sukses=0, gagal=0, reward=0.0, percobaan=0,
             "updated_ts": time.time(),
             "paused": _pause_requested(),
             "last_outcome": str(outcome or ""),
-            "profile": active_profile()}), encoding="utf-8")
+            "profile": _effective_profile()}), encoding="utf-8")
     except Exception:
         pass
 
@@ -7668,6 +8201,7 @@ def cmd_auto(args) -> int:
     kegagalan setelah start sudah cancel terverifikasi di dalam
     _run_one_web_detail; Ctrl+C di tengah tugas pun cancel dulu
     sebelum keluar, dan di sini dibersihkan sekali lagi."""
+    _lock_run_profile(force=True)
     lo, hi = getattr(args, "jeda", (120, 240)) or (120, 240)
     global _JEDA_LO
     _JEDA_LO = lo
@@ -7842,6 +8376,11 @@ def cmd_auto(args) -> int:
                     f"{active_profile()} ditandai. "
                     f"{_suspend_suggestion()}. Earnings beku: "
                     f"{_freeze_line()}")
+                break
+            elif outcome == "pr_auth":
+                log("STOP AUTO: token/sesi pr.social ditolak "
+                    "(auth error fetch, bukan tugas habis). "
+                    "Setup ulang token pr.social lalu jalan lagi.")
                 break
             elif outcome == "cookie_dead":
                 # Konfirmasi dulu: sesi goyang sesaat (rotasi/IP)
