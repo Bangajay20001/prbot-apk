@@ -2237,17 +2237,37 @@ def _set_cookies(headers) -> list:
         return [v] if v else []
 
 
+def _has_real_login_form(raw: str) -> bool:
+    """v3.8 form login ASLI: tag <form> action/id login + field
+    password. Substring "loginForm"/link /accounts/login di bundle
+    shell/404 BUKAN bukti (regresi v3.7: topsearch 404 divonis
+    cookie mati padahal menu 1 sesi sehat)."""
+    low = str(raw or "").lower()
+    if "password" not in low:
+        return False
+    for form in re.findall(r"<form\b[^>]*>", low):
+        if "/accounts/login" in form or "loginform" in form:
+            return True
+    return False
+
+
 def _html_diag(raw: str, final_url: str = "",
                content_type: str = "", redirects=None) -> dict:
     """v3.7 diagnostik respons non-JSON TANPA HTML mentah/nilai
     rahasia: path final (tanpa query), content-type, panjang,
-    marker ada/tidak, rantai redirect (status + path tujuan)."""
+    marker ada/tidak, rantai redirect (status + path tujuan).
+    v3.8 marker login dipisah: loginLink (substring/link, lemah),
+    loginForm (form asli + password), loginPath (path final
+    /accounts/login, kuat)."""
     low = str(raw or "").lower()
     path = urllib.parse.urlparse(final_url or "").path or "/"
     markers = []
-    if "loginform" in low or "/accounts/login" in low \
-            or "/accounts/login" in path:
+    if "loginform" in low or "/accounts/login" in low:
+        markers.append("loginLink")
+    if _has_real_login_form(raw):
         markers.append("loginForm")
+    if path.startswith("/accounts/login"):
+        markers.append("loginPath")
     if "challenge_required" in low or "checkpoint_required" in low \
             or "/challenge/" in path or "/checkpoint/" in path:
         markers.append("challenge")
@@ -2662,7 +2682,14 @@ class IGWeb:
                 raise IGSuspended(
                     f"IG akun suspend/disabled (HTML) "
                     f"status={status} di {path}; {dtxt}")
-            if "loginForm" in markers:
+            # v3.8 vonis mati HANYA bukti kuat: 401, path final
+            # /accounts/login (redirect), atau form login asli di
+            # homepage. HTML lookup (topsearch/search/web_profile)
+            # 404/5xx + loginLink/loginForm = endpoint error,
+            # rantai user_id lanjut jalur berikutnya.
+            if status == 401 or "loginPath" in markers or (
+                    "loginForm" in markers and not lookup
+                    and path.split("?")[0] in ("/", "")):
                 raise IGSessionDead(
                     f"cookie IG mati/login HTML status={status} "
                     f"di {path}; {dtxt} - ambil cookie baru lalu "
@@ -2855,9 +2882,9 @@ class IGWeb:
         if who:
             return {"username": who, "status": "ok",
                     "source": "homepage"}
-        if ('/accounts/login' in html or 'name="password"' in html
-                or '"loginForm"' in html
-                or "loginForm" in html):
+        # v3.8 substring loginForm/link login saja TIDAK cukup;
+        # hanya form login asli (action login + password).
+        if _has_real_login_form(html):
             raise IGSessionDead(
                 "homepage IG menampilkan form login - cookie mati, "
                 "ambil cookie baru lalu menu Setup")
@@ -2982,10 +3009,32 @@ class IGWeb:
                 rate_limited += 1
                 errors.append(f"{name}: {e}")
                 continue
-            except (IGSessionDead, IGChallenge, IGBlocked):
+            except IGSessionDead as e:
+                # v3.8 klaim mati dari endpoint lookup diverifikasi
+                # sekali lewat homepage: sehat/tidak-tahu (200
+                # tanpa form login asli) = downgrade endpoint
+                # error + lanjut jalur berikutnya; mati beneran
+                # (current_user raise) = STOP.
+                try:
+                    self.current_user()
+                except (IGSessionDead, IGChallenge,
+                        IGSuspended):
+                    raise
+                except Exception:
+                    pass  # homepage 429/403/endpoint: bukan vonis
+                self._endpoint_mark(name, True)
+                errors.append(
+                    f"{name}: klaim sesi mati tidak terbukti "
+                    f"(homepage bukan form login), downgrade: {e}")
+                continue
+            except (IGChallenge, IGBlocked):
                 raise
             except Exception as e:
-                self._endpoint_mark(name, False)
+                # v3.8 endpoint lookup 404 HTML di-cooldown
+                # sendiri (skip sementara), jalur lain jalan.
+                html404 = ("404" in str(e) and (
+                    "HTML" in str(e) or "endpoint_html" in str(e)))
+                self._endpoint_mark(name, html404)
                 errors.append(f"{name}: {type(e).__name__}: {e}")
                 continue
             self._endpoint_mark(name, False)
@@ -3244,8 +3293,9 @@ class IGWeb:
         markers = {
             "dtsg": bool(tok["dtsg"]),
             "LSD": bool(tok["lsd"]),
-            "loginForm": ("loginform" in low
+            "loginLink": ("loginform" in low
                           or "/accounts/login" in low),
+            "loginForm": _has_real_login_form(html),
             "challenge": ("challenge" in low
                           or "checkpoint" in low),
             "feedback": "feedback" in low,
