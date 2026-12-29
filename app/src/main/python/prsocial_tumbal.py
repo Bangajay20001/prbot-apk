@@ -3718,11 +3718,37 @@ class IGWeb:
             "semua jalur like gagal: "
             + " | ".join(self._dedupe_errors(errors)))
 
-def target_username(url: str) -> str:
-    m = re.search(r"instagram\.com/([A-Za-z0-9._]+)/?", url)
-    if not m or m.group(1) in ("p", "reel", "reels", "tv", "stories"):
-        raise RuntimeError(f"username target tidak ketemu di {url}")
+_IG_RESERVED_SEGMENTS = frozenset({
+    "p", "reel", "reels", "tv", "stories", "explore", "accounts",
+    "direct", "about", "legal", "privacy", "developer", "developers",
+    "help", "press", "api", "oauth", "challenge", "login", "logout",
+    "signup", "web", "static", "graphql", "session", "terms",
+    "safety", "directory", "emails", "invites", "nametag", "archive",
+    "saved", "tagged", "followers", "following", "settings",
+})
+
+
+def target_username_safe(url: str) -> str:
+    """v3.6: username profil dari URL, TIDAK PERNAH raise.
+
+    URL kosong / bukan instagram.com / segmen reserved (/p/, /reel/,
+    /explore/, ...) = "". Pemanggil pra-start (filter blacklist,
+    gate token, pre-resolve, handler, prefetch) wajib pakai ini:
+    kandidat like URL-nya /p/ atau /reel/, v3.5 crash RuntimeError
+    di filter sebelum start (regresi screenshot 2026-12-29 09:19).
+    """
+    m = re.search(r"instagram\.com/([A-Za-z0-9._]+)",
+                  str(url or ""), re.IGNORECASE)
+    if not m or m.group(1).lower() in _IG_RESERVED_SEGMENTS:
+        return ""
     return m.group(1)
+
+
+def target_username(url: str) -> str:
+    target = target_username_safe(url)
+    if not target:
+        raise RuntimeError(f"username target tidak ketemu di {url}")
+    return target
 
 
 # ---------------------------------------------------------------- modes
@@ -6546,7 +6572,7 @@ def _run_one_ig_detail(action_want: str,
     cand_list = [t for t in cand_list
                  if not _token_blacklisted(
                      st, t.get("id"),
-                     target_username(_task_url(t) or ""))]
+                     target_username_safe(_task_url(t) or ""))]
     if _bl_before and not cand_list:
         wait = _record_token_missing(st)
         log("semua kandidat lagi blacklist token dtsg "
@@ -6558,6 +6584,7 @@ def _run_one_ig_detail(action_want: str,
             f"blacklist token dtsg sementara")
     lookup_failures = 0
     token_failures = 0
+    invalid_failures = 0
     active_free_tried = False
     last_lookup_err = ""
     idx = 0
@@ -6570,7 +6597,17 @@ def _run_one_ig_detail(action_want: str,
             # PRE-RESOLVE user_id SEBELUM start: lookup gagal/429
             # tidak membakar slot (dulu start -> cancel beruntun).
             cand_url = _task_url(cand)
-            pre_target = target_username(cand_url) if cand_url else ""
+            pre_target = target_username_safe(cand_url)
+            if cand_url and not pre_target:
+                # v3.6: URL follow bukan profil (rusak/reserved):
+                # skip kandidat + log jujur TANPA start/cancel,
+                # bukan crash tak terduga. URL kosong tetap lanjut:
+                # respons start bisa membawa URL target.
+                invalid_failures += 1
+                log(f"skip tugas {task_id}: URL follow bukan "
+                    f"profil ({cand_url}), tanpa start/cancel, "
+                    f"coba kandidat berikutnya")
+                continue
             if pre_target:
                 try:
                     cached_uid = ig._uid_cached(pre_target)
@@ -6621,8 +6658,10 @@ def _run_one_ig_detail(action_want: str,
         # blacklist kandidat, slot TIDAK terbakar, tidak ada
         # start->cancel. Sudah-follow dari HTML = POST tidak
         # perlu, gate dilewati.
-        _gate_target = pre_target or target_username(
-            _task_url(cand) or "")
+        # v3.6: username target hanya buat follow; gate like jalan
+        # tanpa username (URL like /p//reel/ bukan profil).
+        _gate_target = (pre_target or target_username_safe(
+            _task_url(cand) or "")) if action == "follow" else ""
         _already_pre = bool(
             pre_html and _gate_target and (
                 ig.profile_following(_gate_target, pre_html) is True
@@ -6714,6 +6753,11 @@ def _run_one_ig_detail(action_want: str,
                 f"beruntun ({lookup_failures}x): backoff "
                 f"{int(wait // 60)} menit. {last_lookup_err}")
             return 2, "hourly_limit", 0.0, wait
+        if invalid_failures:
+            log(f"semua kandidat follow URL-nya bukan profil "
+                f"({invalid_failures}x, slot tidak terbakar), "
+                f"tunggu 60 detik")
+            return 2, "failed", 0.0, 60.0
         log("tidak ada kandidat yang berhasil di-start "
             "(pre-resolve/slot), tunggu sebentar")
         return 2, "failed", 0.0, 60.0
@@ -6851,7 +6895,7 @@ def _run_one_ig_detail(action_want: str,
             # POST belum terkirim: blacklist tugas ini, outcome
             # token_missing, tidak dihitung gagal tugas.
             _blacklist_token_task(
-                st, task_id, target_username(url or ""))
+                st, task_id, target_username_safe(url or ""))
             return 2, "token_missing", 0.0, \
                 _record_token_missing(st)
         return 2, "failed", 0.0, 0.0
@@ -6987,7 +7031,7 @@ def _prefetch_next_follow_uid() -> None:
             if _norm_action(t) != "follow":
                 continue
             url = _task_url(t)
-            target = target_username(url) if url else ""
+            target = target_username_safe(url)
             if not target or ig._uid_cached(target):
                 continue
             uid = ig.user_id(target)
