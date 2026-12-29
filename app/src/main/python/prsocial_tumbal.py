@@ -2251,6 +2251,16 @@ def _has_real_login_form(raw: str) -> bool:
     return False
 
 
+def _is_risky_contactpoint_path(path: str) -> bool:
+    """v3.9 path verifikasi titik kontak/consent IG. HANYA path
+    final/redirect yang dipercaya: string-nya di body shell bisa
+    cuma rute bundle (pelajaran false-positive loginLink v3.8)."""
+    low = str(path or "").lower()
+    return ("update_risky_contactpoint" in low
+            or "/accounts/consent" in low
+            or "contactpoint" in low)
+
+
 def _html_diag(raw: str, final_url: str = "",
                content_type: str = "", redirects=None) -> dict:
     """v3.7 diagnostik respons non-JSON TANPA HTML mentah/nilai
@@ -2271,6 +2281,13 @@ def _html_diag(raw: str, final_url: str = "",
     if "challenge_required" in low or "checkpoint_required" in low \
             or "/challenge/" in path or "/checkpoint/" in path:
         markers.append("challenge")
+    # v3.9 risky contactpoint: path final ATAU tujuan redirect.
+    if _is_risky_contactpoint_path(path) or any(
+            _is_risky_contactpoint_path(
+                (r or {}).get("path") if isinstance(r, dict)
+                else "")
+            for r in (redirects or [])):
+        markers.append("riskyContactpoint")
     if "feedback_required" in low \
             or "please wait a few minutes" in low:
         markers.append("feedback")
@@ -2621,6 +2638,8 @@ class IGWeb:
         try:
             raw = self.open_page(f"{IG_BASE}/")
             self._remember_tokens(self._page_tokens(raw))
+        except (IGChallenge, IGSuspended, IGSessionDead):
+            raise  # v3.9 risky/challenge jangan ditelan
         except Exception:
             pass
 
@@ -2694,6 +2713,13 @@ class IGWeb:
                     f"cookie IG mati/login HTML status={status} "
                     f"di {path}; {dtxt} - ambil cookie baru lalu "
                     f"menu Setup")
+            if "riskyContactpoint" in markers:
+                raise IGChallenge(
+                    f"IG minta verifikasi titik kontak "
+                    f"(update_risky_contactpoint) HTML "
+                    f"status={status} di {path}; {dtxt} - "
+                    f"selesaikan prompt verifikasi email/nomor "
+                    f"di aplikasi IG, jangan setup ulang cookie")
             if "challenge" in markers:
                 raise IGChallenge(
                     f"IG challenge/checkpoint HTML status={status} "
@@ -2702,6 +2728,17 @@ class IGWeb:
             if "feedback" in markers:
                 raise IGBlocked(
                     f"IG spam/feedback HTML status={status} "
+                    f"di {path}; {dtxt}")
+            # v3.9 HTML 429 lookup = rate-limit endpoint, bukan
+            # failed biasa (dulu cabang bad_json jalan duluan).
+            if status == 429:
+                if lookup:
+                    raise IGLookupRateLimit(
+                        f"IG lookup 429 HTML di {path} "
+                        f"(bukan block aksi, tanpa cooldown "
+                        f"akun); {dtxt}")
+                raise IGBlocked(
+                    f"IG spam/rate-limit HTML status={status} "
                     f"di {path}; {dtxt}")
             raise IGEndpointHtml(
                 f"endpoint_html {path} balas HTML bukan JSON "
@@ -2716,6 +2753,14 @@ class IGWeb:
                 or data.get("spam") is True:
             # feedback_required/spam = block aksi asli, di mana pun.
             raise IGBlocked(f"IG spam/feedback status={status} {msg}")
+        if any(k in blob for k in ("update_risky_contactpoint",
+                                   "risky_contactpoint",
+                                   "consent_required")):
+            raise IGChallenge(
+                f"IG minta verifikasi titik kontak/consent "
+                f"status={status} di {path} {msg} - selesaikan "
+                f"prompt verifikasi email/nomor di aplikasi IG, "
+                f"jangan setup ulang cookie")
         if status == 429:
             if lookup:
                 raise IGLookupRateLimit(
@@ -2778,6 +2823,13 @@ class IGWeb:
                 _is_ig_suspend_text(raw[:4000]):
             raise IGSuspended("IG redirect/halaman akun "
                               "suspend/disabled")
+        if _is_risky_contactpoint_path(
+                urllib.parse.urlparse(final or "").path):
+            raise IGChallenge(
+                "IG redirect ke verifikasi titik kontak "
+                "(update_risky_contactpoint) - selesaikan prompt "
+                "verifikasi email/nomor di aplikasi IG, jangan "
+                "setup ulang cookie")
         if "/challenge/" in final or "/checkpoint/" in final:
             raise IGChallenge("IG redirect ke challenge/checkpoint - "
                               "selesaikan verifikasi manual di aplikasi")
@@ -2859,6 +2911,13 @@ class IGWeb:
                 _is_ig_suspend_text(raw[:4000]):
             raise IGSuspended("IG redirect/halaman akun "
                               "suspend/disabled")
+        if _is_risky_contactpoint_path(
+                urllib.parse.urlparse(final or "").path):
+            raise IGChallenge(
+                "IG redirect ke verifikasi titik kontak "
+                "(update_risky_contactpoint) - selesaikan prompt "
+                "verifikasi email/nomor di aplikasi IG, jangan "
+                "setup ulang cookie")
         if "/challenge/" in final or "/checkpoint/" in final:
             raise IGChallenge("IG redirect ke challenge/checkpoint - "
                               "selesaikan verifikasi manual di aplikasi")
@@ -2981,6 +3040,8 @@ class IGWeb:
         viewer = str(self.jar.get("ds_user_id") or "")
         errors = []
         rate_limited = 0
+        json_empty = 0        # v3.9 jalur JSON kosong beneran
+        endpoint_html = 0     # v3.9 jalur HTML/restricted
         raw = profile_html
         if raw is None:
             try:
@@ -3030,6 +3091,9 @@ class IGWeb:
             except (IGChallenge, IGBlocked):
                 raise
             except Exception as e:
+                if isinstance(e, IGEndpointHtml) or \
+                        "endpoint_html" in str(e):
+                    endpoint_html += 1
                 # v3.8 endpoint lookup 404 HTML di-cooldown
                 # sendiri (skip sementara), jalur lain jalan.
                 html404 = ("404" in str(e) and (
@@ -3041,7 +3105,17 @@ class IGWeb:
             if uid and str(uid) != viewer:
                 self._uid_remember(username, str(uid))
                 return str(uid)
+            json_empty += 1
             errors.append(f"{name}: username tidak ketemu persis")
+        # v3.9 vonis "tidak ditemukan/private" HANYA kalau jalur
+        # JSON kosong dan tidak ada jalur restricted/429 yang
+        # belum terbukti. Semua/mixed HTML = endpoint_html jujur.
+        if endpoint_html:
+            raise IGEndpointHtml(
+                f"endpoint_html user @{username} belum bisa "
+                f"diverifikasi: endpoint lookup balas "
+                f"HTML/restricted, BUKAN vonis tidak "
+                f"ditemukan/private ({'; '.join(errors)})")
         if rate_limited:
             raise IGLookupRateLimit(
                 f"semua jalur lookup @{username} kena 429/throttle "
@@ -3333,6 +3407,8 @@ class IGWeb:
             return tok
         try:
             home = self.open_page(f"{IG_BASE}/")
+        except (IGChallenge, IGSuspended, IGSessionDead):
+            raise  # v3.9 risky/challenge jangan ditelan
         except Exception:
             home = ""
         home_tok = self._page_tokens(home)
@@ -6882,10 +6958,17 @@ def _run_one_ig_detail(action_want: str,
                 except (IGSessionDead, IGChallenge, IGBlocked) as e:
                     log(f"IG {type(e).__name__} saat pre-resolve "
                         f"@{pre_target}: {e} (slot tidak terbakar)")
-                    return (1 if isinstance(e, IGSessionDead) else 3,
-                            "cookie_dead" if isinstance(
-                                e, IGSessionDead) else "blocked",
-                            0.0, 0.0)
+                    if isinstance(e, IGSessionDead):
+                        return 1, "cookie_dead", 0.0, 0.0
+                    # v3.9 cooldown AKUN persisten (challenge
+                    # +-1 jam): run/Auto berikutnya tidak
+                    # start->cancel nabrak redirect yang sama.
+                    cd = _record_block(
+                        st, action, str(e),
+                        challenge=isinstance(e, IGChallenge))
+                    set_cooldown(st, cd,
+                                 f"IG block/challenge: {e}")
+                    return 3, "blocked", 0.0, cd
                 except Exception as e:
                     log(f"pre-resolve @{pre_target} gagal "
                         f"({type(e).__name__}: {e}), skip kandidat "
@@ -6906,9 +6989,31 @@ def _run_one_ig_detail(action_want: str,
                 ig.profile_following(_gate_target, pre_html) is True
                 or ig.profile_outgoing(_gate_target, pre_html)
                 is True))
-        _gate_ok, _gate_missing, _gate_presence = (True, [], {}) \
-            if _already_pre else ig._gate_tokens(
-                pre_html or "", _gate_target or "")
+        try:
+            _gate_ok, _gate_missing, _gate_presence = \
+                (True, [], {}) if _already_pre else \
+                ig._gate_tokens(pre_html or "",
+                                _gate_target or "")
+        except IGSuspended as e:
+            _mark_suspended(st, str(e), "gate-token")
+            log(f"IG SUSPEND saat gate token: {e} (slot tidak "
+                f"terbakar). {_suspend_suggestion()}")
+            return 4, "suspended", 0.0, 0.0
+        except IGSessionDead as e:
+            log(f"IG cookie mati saat gate token: {e} (slot "
+                f"tidak terbakar)")
+            return 1, "cookie_dead", 0.0, 0.0
+        except (IGBlocked, IGChallenge) as e:
+            # v3.9 risky/challenge dari homepage cadangan gate:
+            # STOP tanpa start + cooldown akun persisten.
+            cd = _record_block(st, action, str(e),
+                               challenge=isinstance(
+                                   e, IGChallenge))
+            set_cooldown(st, cd, f"IG block/challenge: {e}")
+            log(f"IG {type(e).__name__} saat gate token: {e} "
+                f"(slot tidak terbakar) -> cooldown "
+                f"{int(cd // 60)} menit")
+            return 3, "blocked", 0.0, cd
         if not _already_pre and not _gate_ok:
             token_failures += 1
             _blacklist_token_task(st, task_id, _gate_target or "")
