@@ -2435,6 +2435,13 @@ class IGWeb:
         self.csrftoken = self.jar.get("csrftoken", "")
         self.persist = persist
         self.rotations = 0
+        # v3.5: cache token halaman (dtsg/lsd/rollout/hsi) sesi ini.
+        # Nilai token TIDAK pernah masuk log/state/disk.
+        self._token_cache: dict = {}
+        self._token_cache_ts = 0.0
+        self._token_missing_until = 0.0
+        self._last_final_url = ""
+        self._last_page_status = 0
 
     @property
     def full_cookie(self) -> str:
@@ -2507,11 +2514,13 @@ class IGWeb:
 
     def _ensure_csrf(self) -> None:
         """csrftoken kosong/basi: ambil homepage sekali (Set-Cookie
-        diserap jar) persis browser sebelum POST."""
+        diserap jar) persis browser sebelum POST. v3.5: HTML
+        homepage tidak dibuang — tokennya jadi cache cadangan."""
         if self.csrftoken:
             return
         try:
-            self.open_page(f"{IG_BASE}/")
+            raw = self.open_page(f"{IG_BASE}/")
+            self._remember_tokens(self._page_tokens(raw))
         except Exception:
             pass
 
@@ -2629,6 +2638,10 @@ class IGWeb:
         status, _ct, final, raw = http_raw(
             url, headers=self._headers(html=True),
             cookie_sink=self._absorb_set_cookies)
+        # v3.5 diagnostik: status + URL final disimpan buat
+        # _page_diag (path saja yang di-log, tanpa query/nilai).
+        self._last_page_status = status
+        self._last_final_url = final or url
         if "/accounts/disabled" in final or \
                 _is_ig_suspend_text(raw[:4000]):
             raise IGSuspended("IG redirect/halaman akun "
@@ -2660,7 +2673,9 @@ class IGWeb:
         supaya pola username ketemu di varian _sharedData/config."""
         out = raw or ""
         for a, b in (("\\u0022", '"'), ("\\u0027", "'"),
-                     ("\\/", "/"), ('\\"', '"')):
+                     ("\\u003c", "<"), ("\\u003e", ">"),
+                     ("\\u0026", "&"), ("\\x22", '"'),
+                     ("\\x27", "'"), ("\\/", "/"), ('\\"', '"')):
             out = out.replace(a, b)
         return out
 
@@ -3054,23 +3069,139 @@ class IGWeb:
     FOLLOW_DOC_ID = "30480713304862233"
     FOLLOW_FRIENDLY = "usePolarisFollowUserFollowMutation"
 
+    # v3.5 (screenshot Ajayy 2026-12-29 09:11): parser token dulu
+    # cuma satu varian persis tanpa decode/spasi, token dicek
+    # sesudah start, tugas sama start->cancel berulang. Sekarang
+    # multi-varian + decode, cache sesi + homepage cadangan,
+    # gate sebelum start, diagnostik tanpa nilai token.
+    @staticmethod
+    def _valid_token(v: str) -> bool:
+        v = str(v or "")
+        return len(v) >= 6 and bool(
+            re.fullmatch(r"[A-Za-z0-9_\-:.%+/=]+", v))
+
     def _page_tokens(self, raw: str) -> dict:
-        def grab(pat):
-            mm = re.search(pat, raw)
-            return mm.group(1) if mm else ""
-        return {
-            "dtsg": grab(r'"dtsg":\{"token":"([^"]+)"'),
-            "lsd": grab(r'"LSD",\[\],\{"token":"([^"]+)"')
-                   or grab(r'lsd":"([^"]+)"'),
-            "rollout": grab(r'rollout_hash":"(\d+)"'),
-            "hsi": grab(r'hsi":"(\d+)"'),
+        html = self._decode_ig_html(raw or "")
+
+        def grab(pats):
+            for pat in pats:
+                mm = re.search(pat, html)
+                if mm and self._valid_token(mm.group(1)):
+                    return mm.group(1)
+            return ""
+
+        dtsg = grab((
+            r'"dtsg"\s*:\s*\{\s*"token"\s*:\s*"([^"]+)"',
+            r"'dtsg'\s*:\s*\{\s*'token'\s*:\s*'([^']+)'",
+            r'DTSGInitialData.{0,200}?"token"\s*:\s*"([^"]+)"',
+            r'"(?:__)?fb_dtsg"\s*:\s*"([^"]+)"',
+            r"(?:__)?fb_dtsg[\"']?\s*[:=]\s*[\"']([^\"']+)[\"']",
+            r'name="(?:__)?fb_dtsg"[^>]*value="([^"]+)"',
+            r'value="([^"]+)"[^>]*name="(?:__)?fb_dtsg"',
+            r'"dtsg"\s*:\s*"([^"]+)"',
+        ))
+        lsd = grab((
+            r'"LSD"\s*,\s*\[\]\s*,\s*\{\s*"token"\s*:\s*"([^"]+)"',
+            r'"lsd"\s*:\s*\{\s*"token"\s*:\s*"([^"]+)"',
+            r'"(?:__)?(?:fb_)?lsd"\s*:\s*"([^"]+)"',
+            r"name=\"lsd\"[^>]*value=\"([^\"]+)\"",
+        ))
+        rollout = grab((
+            r'"rollout_hash"\s*:\s*"?(\d{4,})"?',
+            r'"__spin_r"\s*:\s*"?(\d{4,})"?',
+        ))
+        hsi = grab((r'"hsi"\s*:\s*"?(\d{4,})"?',))
+        return {"dtsg": dtsg, "lsd": lsd,
+                "rollout": rollout, "hsi": hsi}
+
+    def _remember_tokens(self, tok: dict) -> None:
+        if tok and tok.get("dtsg"):
+            merged = dict(self._token_cache)
+            for k, v in tok.items():
+                if v:
+                    merged[k] = v
+            self._token_cache = merged
+            self._token_cache_ts = time.time()
+            self._token_missing_until = 0.0
+
+    def _forget_tokens(self) -> None:
+        self._token_cache = {}
+        self._token_cache_ts = 0.0
+
+    def _page_diag(self, raw: str, target: str = "") -> str:
+        """Diagnostik halaman TANPA nilai token/HTML mentah:
+        panjang, status, path final, marker ada/tidak."""
+        html = self._decode_ig_html(raw or "")
+        low = html.lower()
+        path = urllib.parse.urlparse(
+            self._last_final_url or "").path or "/"
+        tok = self._page_tokens(raw or "")
+        markers = {
+            "dtsg": bool(tok["dtsg"]),
+            "LSD": bool(tok["lsd"]),
+            "loginForm": ("loginform" in low
+                          or "/accounts/login" in low),
+            "challenge": ("challenge" in low
+                          or "checkpoint" in low),
+            "feedback": "feedback" in low,
+            "target": bool(target) and target.lower() in low,
+            "viewer": bool(self.username)
+                      and self.username in low,
         }
+        ada = ",".join(k for k, v in markers.items() if v) or "-"
+        tidak = ",".join(k for k, v in markers.items()
+                         if not v) or "-"
+        return (f"diag halaman: {len(raw or '')} byte, "
+                f"status={self._last_page_status or '-'}, "
+                f"path={path}, marker ada=[{ada}] "
+                f"tidak=[{tidak}]")
+
+    def _tokens_for(self, page_html: str = "",
+                    target: str = "") -> dict:
+        """Token dari halaman -> cache sesi -> homepage cadangan.
+        Return dict; dtsg kosong = tidak ada di mana pun (gate
+        sebelum start yang memutuskan skip, bukan start->cancel).
+        Homepage hanya diambil sekali per 60 detik saat kosong,
+        biar kandidat beruntun tidak membanjiri request."""
+        tok = self._page_tokens(page_html or "")
+        if tok["dtsg"]:
+            self._remember_tokens(tok)
+            return tok
+        if self._token_cache.get("dtsg") and \
+                time.time() - self._token_cache_ts < 1800:
+            merged = dict(self._token_cache)
+            for k, v in tok.items():
+                if v:
+                    merged[k] = v
+            return merged
+        if time.time() < self._token_missing_until:
+            return tok
+        try:
+            home = self.open_page(f"{IG_BASE}/")
+        except Exception:
+            home = ""
+        home_tok = self._page_tokens(home)
+        if home_tok["dtsg"]:
+            self._remember_tokens(home_tok)
+            merged = dict(home_tok)
+            for k, v in tok.items():
+                if v:
+                    merged[k] = v
+            return merged
+        self._token_missing_until = time.time() + 60.0
+        log("token dtsg tidak ketemu di halaman target maupun "
+            "homepage cadangan; " + self._page_diag(
+                page_html or home, target))
+        return tok
 
     def _graphql(self, doc_id: str, friendly: str, variables: dict,
                  referer: str, page_html: str) -> dict:
-        tok = self._page_tokens(page_html)
+        tok = self._tokens_for(page_html)
         if not tok["dtsg"]:
-            raise IGEndpointError("token dtsg tidak ketemu di halaman")
+            raise IGEndpointError(
+                "token dtsg tidak ketemu di halaman "
+                "(POST belum terkirim); "
+                + self._page_diag(page_html))
         jazoest = "2" + str(sum(ord(c) for c in tok["dtsg"]))
         form = {
             "av": _cookie_value(self.full_cookie, "ds_user_id"),
@@ -3104,7 +3235,13 @@ class IGWeb:
             "POST", f"{IG_BASE}/api/graphql", headers=headers,
             body=urllib.parse.urlencode(form),
             cookie_sink=self._absorb_set_cookies)
-        self._classify(status, data, "/api/graphql")
+        try:
+            self._classify(status, data, "/api/graphql")
+        except Exception as e:
+            if any(k in str(e).lower() for k in
+                   ("dtsg", "token", "csrf")):
+                self._forget_tokens()  # token ditolak, jangan cache
+            raise
         if data.get("errors"):
             msgs = []
             for err in data["errors"] if isinstance(
@@ -3116,9 +3253,13 @@ class IGWeb:
                                     or err.get("code") or err)[:160])
                 else:
                     msgs.append(str(err)[:160])
+            if any(k in "; ".join(msgs).lower() for k in
+                   ("dtsg", "token", "csrf")):
+                self._forget_tokens()
             raise IGEndpointError(
                 f"GraphQL {friendly} HTTP {status}: "
                 + "; ".join(msgs))
+        self._remember_tokens(tok)
         return data
 
     def follow(self, uid: str, username: str = "",
@@ -5422,6 +5563,55 @@ def _free_server_active_slot(pr: "PrWeb", st: dict) -> tuple:
     return True, True
 
 
+# ------------------------------------------------- v3.5 token dtsg
+# Kegagalan token deterministik: tugas yang sama jangan dipilih
+# lagi putaran berikut (cancel mengembalikan dia ke pool, sort
+# reward terbesar memenangkannya lagi = loop start->cancel).
+# Blacklist sementara task_id+target 45 menit di state cooldown,
+# error token identik 3x beruntun = cooldown panjang jujur,
+# outcome token_missing tidak dihitung gagal tugas (POST belum
+# terkirim, slot gate tidak terbakar).
+
+def _token_blacklist_key(task_id, target: str = "") -> str:
+    return f"{task_id}|{str(target or '').lower()}"
+
+
+def _token_blacklisted(st: dict, task_id, target: str = "") -> bool:
+    bl = st.get("token_blacklist") or {}
+    exp = float(bl.get(_token_blacklist_key(task_id, target)) or 0)
+    return exp > time.time()
+
+
+def _blacklist_token_task(st: dict, task_id,
+                          target: str = "") -> None:
+    bl = dict(st.get("token_blacklist") or {})
+    now = time.time()
+    bl = {k: v for k, v in bl.items() if float(v or 0) > now}
+    bl[_token_blacklist_key(task_id, target)] = now + 45 * 60
+    st["token_blacklist"] = bl
+    save_state(st)
+
+
+def _record_token_missing(st: dict) -> float:
+    """Rem error identik: streak token_missing. Return wait detik
+    (5 menit, streak >=3 = 30 menit + log jujur)."""
+    n = int(st.get("token_missing_streak") or 0) + 1
+    st["token_missing_streak"] = n
+    save_state(st)
+    if n >= 3:
+        log(f"token dtsg hilang {n}x beruntun: cooldown 30 menit, "
+            f"cek IP/VPN stabil + challenge di aplikasi IG; "
+            f"bukan cookie mati, jangan setup ulang cookie")
+        return 1800.0
+    return 300.0
+
+
+def _clear_token_missing(st: dict) -> None:
+    if st.get("token_missing_streak"):
+        st["token_missing_streak"] = 0
+        save_state(st)
+
+
 # ------------------------------------------------- brutal + awet
 # Tujuan: throughput maksimal TAPI akun/sesi awet berhari-hari.
 # Bukan istirahat panjang (ditolak Ajayy): pola burst manusiawi,
@@ -6116,7 +6306,7 @@ def _run_one_ig_detail(action_want: str,
     """Satu tugas jalur cookies. Return (rc, outcome, reward, wait_s).
     outcome: success|cookie_dead|suspended|blocked|cooldown|gap|
     no_tasks|hourly_limit|network|endpoint|failed|pending_cancel|
-    active_task.
+    active_task|token_missing.
     auto/run-loop untuk memutuskan tunggu/lanjut/berhenti tanpa
     menebak dari rc saja. Semua kegagalan setelah start tetap
     cancel terverifikasi (perilaku lama tidak berubah)."""
@@ -6351,7 +6541,23 @@ def _run_one_ig_detail(action_want: str,
                   if _norm_action(t) == "follow"][:5]
                  + [t for t in tasks
                     if _norm_action(t) == "like"][:3])
+    # v3.5: tugas blacklist token tidak dipilih lagi (45 menit).
+    _bl_before = len(cand_list)
+    cand_list = [t for t in cand_list
+                 if not _token_blacklisted(
+                     st, t.get("id"),
+                     target_username(_task_url(t) or ""))]
+    if _bl_before and not cand_list:
+        wait = _record_token_missing(st)
+        log("semua kandidat lagi blacklist token dtsg "
+            "(kegagalan deterministik barusan), slot tidak "
+            "terbakar, tidak dihitung gagal tugas")
+        return 2, "token_missing", 0.0, wait
+    if len(cand_list) < _bl_before:
+        log(f"{_bl_before - len(cand_list)} kandidat di-skip "
+            f"blacklist token dtsg sementara")
     lookup_failures = 0
+    token_failures = 0
     active_free_tried = False
     last_lookup_err = ""
     idx = 0
@@ -6409,6 +6615,32 @@ def _run_one_ig_detail(action_want: str,
                         f"({type(e).__name__}: {e}), skip kandidat "
                         f"tanpa start/cancel")
                     continue
+        # v3.5 GATE TOKEN sebelum start (follow + like, termasuk
+        # user_id dari cache): halaman target -> cache sesi ->
+        # homepage cadangan. Token tetap tidak ada = skip +
+        # blacklist kandidat, slot TIDAK terbakar, tidak ada
+        # start->cancel. Sudah-follow dari HTML = POST tidak
+        # perlu, gate dilewati.
+        _gate_target = pre_target or target_username(
+            _task_url(cand) or "")
+        _already_pre = bool(
+            pre_html and _gate_target and (
+                ig.profile_following(_gate_target, pre_html) is True
+                or ig.profile_outgoing(_gate_target, pre_html)
+                is True))
+        if not _already_pre and not ig._tokens_for(
+                pre_html or "", _gate_target or "")["dtsg"]:
+            token_failures += 1
+            _blacklist_token_task(st, task_id, _gate_target or "")
+            log(f"token dtsg tidak ada buat tugas {task_id} "
+                f"@{_gate_target or '?'} (halaman+cache+homepage "
+                f"kosong), skip TANPA start, blacklist 45 menit, "
+                f"coba kandidat berikutnya")
+            ledger({"event": "web_token_missing",
+                    "task_id": task_id, "action": action,
+                    "target": _gate_target, "pre_start": True})
+            continue
+        _clear_token_missing(st)
         log(f"ambil tugas id={task_id} action={action} "
             f"reward=${_reward(task)}")
         status, started = pr.start(task_id)
@@ -6469,6 +6701,13 @@ def _run_one_ig_detail(action_want: str,
                    else "failed"), 0.0, 60.0
     if not started or not (isinstance(started, dict)
                            and started.get("ok", True)):
+        if token_failures and not lookup_failures:
+            wait = _record_token_missing(st)
+            log(f"semua kandidat kena token dtsg hilang "
+                f"({token_failures}x, slot tidak terbakar, "
+                f"bukan gagal tugas), tunggu {int(wait // 60)} "
+                f"menit; cek IP/VPN stabil + challenge IG")
+            return 2, "token_missing", 0.0, wait
         if lookup_failures:
             wait = _record_lookup_429(st)
             log(f"semua kandidat follow gagal resolusi lookup "
@@ -6608,6 +6847,13 @@ def _run_one_ig_detail(action_want: str,
                 "action": action, "detail": str(e)})
         if isinstance(e, KeyboardInterrupt):
             raise
+        if "token dtsg" in str(e).lower():
+            # POST belum terkirim: blacklist tugas ini, outcome
+            # token_missing, tidak dihitung gagal tugas.
+            _blacklist_token_task(
+                st, task_id, target_username(url or ""))
+            return 2, "token_missing", 0.0, \
+                _record_token_missing(st)
         return 2, "failed", 0.0, 0.0
 
     st["last_action_at"] = time.time()
@@ -6949,6 +7195,13 @@ def cmd_run_loop(args) -> int:
                 "cancel manual di my tasks dulu (bukan gagal "
                 "tugas, tidak ada yang dibatalkan bot)")
             break
+        elif outcome == "token_missing":
+            log("STOP loop: token dtsg tidak ketemu "
+                "(halaman+cache+homepage kosong, POST belum "
+                "terkirim, bukan gagal tugas, bukan cookie "
+                "mati); cek IP/VPN stabil + challenge IG, "
+                "tes 1 tugas menu 3 sesudahnya")
+            break
         elif outcome == "no_tasks":
             _wd_checkpoint(force=True)
             log("loop berhenti: " + (_LAST_NO_TASKS_REASON
@@ -7225,6 +7478,19 @@ def cmd_auto(args) -> int:
                 _wd_checkpoint()
                 _sleep_countdown(tunggu, "tunggu cancel manual "
                                  "tugas aktif")
+            elif outcome == "token_missing":
+                # Bukan gagal tugas: POST belum terkirim, slot
+                # gate tidak terbakar. Cooldown jujur (rem error
+                # identik di _record_token_missing), bukan loop
+                # start->cancel tugas yang sama.
+                percobaan -= 1
+                gagal_beruntun = 0
+                tunggu = wait if wait > 0 else 300.0
+                log(f"token dtsg hilang, cooldown "
+                    f"{int(tunggu)} detik lalu cek lagi "
+                    f"(tidak dihitung gagal, bukan cookie mati)")
+                _wd_checkpoint()
+                _sleep_countdown(tunggu, "cooldown token dtsg")
             elif outcome == "gap":
                 percobaan -= 1
                 _sleep_countdown(wait, "jeda minimum antar aksi")
