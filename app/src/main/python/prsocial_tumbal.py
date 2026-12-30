@@ -6365,6 +6365,7 @@ def _is_slot_gone_error(status: int, err: str) -> bool:
         k in low for k in
         ("taken", "slot", "not available", "no longer",
          "already taken", "already completed", "already finished",
+         "already claimed",
          "full", "limit reached", "exhausted"))
 
 
@@ -7501,7 +7502,7 @@ def _run_one_ig_detail(action_want: str,
     bd = _task_breakdown(raw_tasks, counts)
     tasks = [t for t in raw_tasks
              if _norm_action(t) in ("follow", "like")]
-    if not tasks and raw_tasks:
+    if not tasks and (raw_tasks or sum(bd.values()) > 0):  # v4.5 counts aksi lain
         # Kosong di aksi yang dicari tapi ada isi kategori lain:
         # cek semua aksi buat breakdown jujur + fallback Mix.
         # v4.1 raw kosong TOTAL (server cap/kosong murni) tidak
@@ -7564,11 +7565,9 @@ def _run_one_ig_detail(action_want: str,
             like_capped, like_only)
         _jeda_server = int(_LAST_TASK_META.get("jeda_detik") or 0)
         if _jeda_server:
-            _wait = float(max(20, min(_jeda_server, 3600)))
-        elif total == 0:
-            _wait = random.uniform(20.0, 30.0)
+            _wait = float(min(_jeda_server, 3600))
         else:
-            _wait = random.uniform(30.0, 60.0)
+            _wait = 8.0  # v4.5 Ajayy: poll kosong 8 detik
         _override = ("; budget follow bot 65/jam override sadar "
                      "risiko di atas batas server 50/jam"
                      if bf["used"] >= 50 else "")
@@ -7787,6 +7786,7 @@ def _run_one_ig_detail(action_want: str,
             # jeda server 3 dtk lalu ambil task lagi, tanpa
             # set_cooldown persisten.
             wait, dari_server = _pr429_wait(started)
+            _blacklist_slot_taken(task_id)  # v4.5 jangan ulang ID 429
             log(f"start 429 pr.social, tunggu {wait:g} detik "
                 f"({'retry_after server' if dari_server else 'jeda server 3 detik'}) "
                 f"lalu ambil task lagi (bukan cooldown 60 menit)")
