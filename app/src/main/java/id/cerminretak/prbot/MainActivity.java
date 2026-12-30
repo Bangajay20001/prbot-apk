@@ -612,7 +612,7 @@ public class MainActivity extends Activity {
   cek.setOnClickListener(v->{toast("Cek sesi pr.social + IG…");
    bg(()->{String cc=py("check_session",getFilesDir().getAbsolutePath());
     h.post(()->{toast(cc);refreshDash(true);refreshProfiles();});});});
-  String ver="4.0";
+  String ver="4.1";
   try{ver=getPackageManager().getPackageInfo(
     getPackageName(),0).versionName;}catch(Exception ignored){}
   d.addView(tv("Rename / hapus / reset suspend per profil di kartu profil di atas. "

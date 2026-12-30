@@ -1953,6 +1953,8 @@ def save_state(st: dict) -> None:
             if _state_domain(k) is None or k not in disk:
                 st.pop(k, None)
         st.update(disk)
+    if "_BA_CACHE" in globals():
+        _BA_CACHE["val"] = None  # v4.1 toggle brutal+awet live
 
 
 def ledger(entry: dict) -> None:
@@ -4458,43 +4460,80 @@ def _warn_jeda_cepat(lo: int) -> None:
 
 
 def _kilat() -> bool:
-    """Mode Kilat: --jeda di bawah 15 dtk (preset 5-15 / CLI custom).
-
-    Jeda sebelum aksi + sebelum api-check ikut dipangkas biar bot
-    lebih cepat dari manusia; preset Brutal (15-30) tidak berubah."""
+    """Mode Kilat: --jeda di bawah 15 dtk (preset 5-15 / CLI custom)."""
     return _JEDA_LO is not None and _JEDA_LO < 15
 
 
+# v4.1 jeda skala kontinu: anchor per preset jeda-bawah.
+# (lo, pre, post, api_check, antar_tugas) — interpolasi log-lo,
+# tidak ada lagi tebing biner Kilat/bukan. Kilat total sleep
+# 3,3-6,0 dtk; Brutal lebih lambat di SEMUA lapisan.
+_WAIT_ANCHORS = [
+    (5,   (0.8, 1.5), (0.3, 0.5), (2.0, 3.0),  (0.2, 1.0)),
+    (15,  (2.0, 4.0), (0.8, 1.5), (2.5, 4.0),  (4.0, 8.0)),
+    (30,  (3.0, 6.0), (1.0, 2.0), (3.0, 5.0),  (8.0, 15.0)),
+    (45,  (5.0, 10.0), (2.0, 3.0), (5.0, 10.0), (20.0, 40.0)),
+    (120, (8.0, 25.0), (5.0, 5.0), (10.0, 25.0), (120.0, 240.0)),
+]
+
+
+def _wait_ranges(lo: float | None = None) -> dict:
+    """Rentang jeda (pre/post/api/antar) buat jeda-bawah lo.
+    lo None = belum dipilih (run-one/menu) -> Aman 120."""
+    lo = float(_JEDA_LO if lo is None else lo or 120)
+    lo = max(5.0, lo)
+    a = _WAIT_ANCHORS
+    if lo <= a[0][0]:
+        r = a[0][1:]
+    elif lo >= a[-1][0]:
+        r = a[-1][1:]
+    else:
+        r = a[-1][1:]
+        for (x0, *r0), (x1, *r1) in zip(a, a[1:]):
+            if x0 <= lo <= x1:
+                f = (math.log(lo) - math.log(x0)) / \
+                    (math.log(x1) - math.log(x0))
+                r = tuple((u0 + (u1 - u0) * f, v0 + (v1 - v0) * f)
+                          for (u0, v0), (u1, v1) in zip(r0, r1))
+                break
+    return dict(zip(("pre", "post", "api", "antar"), r))
+
+
 def _pre_action_wait() -> float:
-    """Dwell DI DALAM urutan IG: buka profil/postingan -> lihat-
-    lihat -> klik follow/like. Audit 2026-12-27 (Ajayy): burst/
-    micro-pause cuma nge-spacing start tugas pr.social; aksi IG
-    sendiri pas Kilat cuma 1-3 dtk uniform = robotik. Brutal+
-    Awet ON (menu 16): dwell lognormal 1,5-4 dtk + sesekali
-    jeda scroll 2-5 dtk, persis manusia buka profil. OFF:
-    perilaku lama persis (override brutal murni)."""
+    """Dwell di dalam urutan IG sebelum klik follow/like.
+    v4.1 skala kontinu mengikuti preset; Brutal+Awet ON dwell
+    lognormal di dalam rentang preset (+scroll sesekali hanya
+    preset Cepat/Aman, Kilat/Brutal tidak ditambah)."""
+    lo_r, hi_r = _wait_ranges()["pre"]
     if brutal_awet_enabled():
-        dwell = random.lognormvariate(math.log(2.2), 0.45)
-        dwell = max(1.5, min(4.0, dwell))
-        if random.random() < 0.12:  # sesekali scroll dulu
+        median = lo_r + (hi_r - lo_r) * 0.35
+        dwell = random.lognormvariate(math.log(max(median, 0.1)),
+                                      0.40)
+        dwell = max(lo_r, min(hi_r, dwell))
+        if (_JEDA_LO or 120) >= 45 and random.random() < 0.12:
             dwell += random.uniform(2, 5)
         return dwell
-    return random.uniform(1, 3) if _kilat() else random.uniform(8, 25)
+    return random.uniform(lo_r, hi_r)
 
 
 def _post_action_wait() -> float:
-    """Dwell sesudah POST follow/like sebelum verifikasi/keluar
-    profil. Brutal+Awet ON: 0,8-2 dtk acak (manusia tidak
-    langsung kabur sesudah klik); OFF: lama persis."""
-    if brutal_awet_enabled():
-        return random.uniform(0.8, 2.0)
-    return 0.5 if _kilat() else 5.0
+    """Dwell sesudah POST follow/like, skala kontinu v4.1."""
+    lo_r, hi_r = _wait_ranges()["post"]
+    return random.uniform(lo_r, hi_r)
 
 
 def _api_check_wait() -> float:
-    """Jeda sebelum api-check: Kilat seminimal yang wajar diterima
-    pr.social (aksi IG perlu sempat terpropagasi sebelum dicek)."""
-    return random.uniform(2, 4) if _kilat() else random.uniform(10, 25)
+    """Jeda sebelum api-check v4.1: preset <=30 cukup 2-5 dtk
+    (propagasi IG tidak butuh 25 dtk; belum tuntas ditutup
+    retry api-check, bukan nunggu lama di depan)."""
+    lo_r, hi_r = _wait_ranges()["api"]
+    return random.uniform(lo_r, hi_r)
+
+
+def _slot_fail_wait() -> float:
+    """v4.1 jeda gagal slot/start/pre-resolve: 1-3 dtk saja,
+    bukan jeda antar tugas penuh (aksi IG belum terkirim)."""
+    return random.uniform(1.0, 3.0)
 
 
 def min_gap() -> float:
@@ -4765,7 +4804,7 @@ class PrWeb:
         self.cookie = pr_web_cookie()
 
     def call(self, method: str, path: str, body: dict | None = None,
-             timeout: int = 30):
+             timeout: int = 15):  # v4.1 fetch/start/api-check 15
         return http_json(method, f"{WEB_BASE}/api{path}",
                          headers={"Cookie": self.cookie,
                                   "Referer": f"{WEB_BASE}/cabinet"},
@@ -4799,7 +4838,8 @@ class PrWeb:
         return self.call("POST", f"/tasks/{task_id}/api-check", {})
 
     def cancel(self, task_id):
-        return self.call("POST", f"/tasks/{task_id}/cancel", {})
+        return self.call("POST", f"/tasks/{task_id}/cancel", {},
+                         timeout=15)  # v4.1 timeout cancel 15
 
     def cancel_verified(self, task_id, retries: int = 4):
         """Cancel WAJIB terverifikasi. v4.0 sukses HANYA 2xx +
@@ -4825,7 +4865,7 @@ class PrWeb:
             log(f"cancel tugas {task_id} percobaan {attempt}/{retries} "
                 f"belum terkonfirmasi ({detail})")
             if attempt < retries:
-                time.sleep(2 * attempt)
+                time.sleep(attempt)  # v4.1 retry cancel 1/2/3
         return False, detail
 
     def history(self, status: str | None = None, limit: int = 100,
@@ -6370,10 +6410,21 @@ def _record_generic_failure(st: dict, task_id,
 # Semua bisa dimatikan: menu 16 / --tanpa-brutal-awet (override
 # manual brutal murni, risiko ditanggung pengguna).
 
+_BA_CACHE: dict = {"ts": 0.0, "val": None}
+
+
 def brutal_awet_enabled(args=None) -> bool:
+    """v4.1 cache 2 detik: dulu load_state dari disk belasan
+    kali per tugas. Toggle live tetap kebaca (cache pendek +
+    save_state mengosongkan cache)."""
     if args is not None and getattr(args, "tanpa_brutal_awet", False):
         return False
-    return bool(load_state().get("brutal_awet", True))
+    now = time.monotonic()
+    if _BA_CACHE["val"] is not None and now - _BA_CACHE["ts"] < 2.0:
+        return _BA_CACHE["val"]
+    val = bool(load_state().get("brutal_awet", True))
+    _BA_CACHE.update(ts=now, val=val)
+    return val
 
 
 def _human_wait(lo: float, hi: float) -> float:
@@ -6399,13 +6450,20 @@ def _tempo_factor(st: dict) -> float:
 def _next_task_wait(st: dict, lo: int, hi: int) -> tuple:
     """(detik, label) jeda antar tugas berikutnya.
 
-    Brutal+Awet ON: burst 8-12 tugas jeda lognormal cepat, lalu
-    micro-pause 20-45 dtk acak (bukan istirahat panjang). Rata-rata
-    Kilat: jeda ~8,6 dtk + micro-pause ~2,3 dtk/tugas = ~10,9 dtk,
-    mirip Kilat lama uniform 5-15 (rata-rata 10 dtk) tapi polanya
-    manusia. OFF: uniform lama persis pilihan pengguna."""
+    v4.1: preset Kilat/Brutal (lo<45) jeda antar tugas ikut
+    skala kontinu _wait_ranges (Kilat 0,2-1 dtk supaya TOTAL
+    jeda tugas sukses 3-6 dtk; Brutal 4-8 dtk), bukan lagi
+    uniform preset penuh yang ditumpuk di atas pre/post/api.
+    Cepat/Aman (lo>=45): uniform/lognormal lo-hi pilihan
+    pengguna persis seperti lama. Brutal+Awet ON: burst +
+    micro-pause ikut skala (Kilat 5-10, Brutal 10-20,
+    Cepat/Aman 20-45 dtk)."""
+    if lo >= 45:
+        a_lo, a_hi = float(lo), float(hi)
+    else:
+        a_lo, a_hi = _wait_ranges(lo)["antar"]
     if not brutal_awet_enabled():
-        return random.uniform(lo, hi), "jeda antar tugas"
+        return random.uniform(a_lo, a_hi), "jeda antar tugas"
     factor = _tempo_factor(st)
     count = int(st.get("burst_count") or 0) + 1
     target = int(st.get("burst_target") or 0)
@@ -6415,13 +6473,15 @@ def _next_task_wait(st: dict, lo: int, hi: int) -> tuple:
         st["burst_count"] = 0
         st["burst_target"] = random.randint(8, 12)
         save_state(st)
-        pause = random.uniform(20, 45) * factor
+        mp = ((5, 10) if lo < 15 else (10, 20) if lo < 45
+              else (20, 45))
+        pause = random.uniform(*mp) * factor
         return pause, (f"micro-pause sesudah burst {target} tugas "
                        f"(brutal+awet)")
     st["burst_count"] = count
     st["burst_target"] = target
     save_state(st)
-    return _human_wait(lo, hi) * factor, "jeda antar tugas"
+    return _human_wait(a_lo, a_hi) * factor, "jeda antar tugas"
 
 
 def _session_age_hours() -> float | None:
@@ -6508,7 +6568,8 @@ def _action_budget(st: dict, action: str) -> dict:
     cap = cap_f if action == "follow" else cap_l
     log_ts = sorted(float(t) for t in (st.get(f"{action}_log") or [])
                     if now - float(t) < 3600)
-    wait = max(60.0, log_ts[0] + 3600 - now) \
+    # v4.1 lantai 60 dtk dibuang: tidur sesuai sisa reset beneran.
+    wait = max(0.0, log_ts[0] + 3600 - now) \
         if len(log_ts) >= cap and log_ts else 0.0
     reset = max(0.0, log_ts[0] + 3600 - now) if log_ts else 0.0
     return {"used": len(log_ts), "cap": cap, "wait": wait,
@@ -7010,6 +7071,19 @@ def _fetch_available(pr, action: str | None = None,
                             action_counts={}, retry_after=0,
                             outcome="")
     while len(tasks) < max_tasks:
+        # v4.1 berhenti di halaman pertama kalau kandidat aksi
+        # yang dicari sudah >=20 (yang dipakai 12 follow+8 like);
+        # pagination hanya kalau isinya kategori lain semua.
+        if offset and action:
+            _cukup = sum(1 for t in tasks
+                         if _norm_action(t) == action)
+            if _cukup >= 20:
+                break
+        if offset and not action:
+            _cukup = sum(1 for t in tasks
+                         if _norm_action(t) in ("follow", "like"))
+            if _cukup >= 20:
+                break
         status, data = pr.available(action, limit=page, offset=offset,
                                     platform=platform)
         if not isinstance(data, dict):
@@ -7090,7 +7164,7 @@ def _fetch_error_outcome(status):
     if outcome == "network" or status == 0 or \
             int(status or 0) >= 500:
         log(f"pr.social tidak terjangkau (HTTP {status})")
-        return 2, "network", 0.0, 60.0
+        return 2, "network", 0.0, 0.0  # v4.1 backoff 15-30+jitter
     log(f"fetch tugas gagal HTTP {status} (bukan kosong), "
         f"tunggu 60 detik")
     return 2, "failed", 0.0, 60.0
@@ -7284,10 +7358,11 @@ def _run_one_ig_detail(action_want: str,
     bd = _task_breakdown(raw_tasks, counts)
     tasks = [t for t in raw_tasks
              if _norm_action(t) in ("follow", "like")]
-    if not tasks:
-        # Kosong di aksi yang dicari: cek semua aksi buat
-        # breakdown jujur (tugas ada di kategori apa) + fallback
-        # Mix. Mode only tetap hanya ambil aksinya sendiri.
+    if not tasks and raw_tasks:
+        # Kosong di aksi yang dicari tapi ada isi kategori lain:
+        # cek semua aksi buat breakdown jujur + fallback Mix.
+        # v4.1 raw kosong TOTAL (server cap/kosong murni) tidak
+        # fetch dobel — kesimpulan kedua pasti sama.
         _astatus, raw_tasks, counts = _fetch_available(pr, None)
         _fe = _fetch_error_outcome(_astatus)
         if _fe:
@@ -7400,12 +7475,13 @@ def _run_one_ig_detail(action_want: str,
     if _gen_before and not cand_list:
         log("semua kandidat lagi blacklist gagal generik "
             "pre-resolve (3x), slot tidak terbakar")
-        return 2, "failed", 0.0, 60.0
+        return 2, "slot_gone", 0.0, _slot_fail_wait()
     if len(cand_list) < _gen_before:
         log(f"{_gen_before - len(cand_list)} kandidat di-skip "
             f"blacklist gagal generik sementara")
     lookup_failures = 0
     token_failures = 0
+    _pre_html_cache = globals().setdefault("_PRE_HTML_CACHE", {})
     invalid_failures = 0
     active_free_tried = False
     last_lookup_err = ""
@@ -7436,9 +7512,15 @@ def _run_one_ig_detail(action_want: str,
                     if cached_uid:
                         pre_uid = cached_uid
                     else:
-                        with spinner(f"buka profil @{pre_target}..."):
-                            pre_html = ig.open_page(
-                                f"{IG_BASE}/{pre_target}/")
+                        pre_html = _pre_html_cache.get(pre_target)
+                        if pre_html is None:
+                            with spinner(
+                                    f"buka profil @{pre_target}..."):
+                                pre_html = ig.open_page(
+                                    f"{IG_BASE}/{pre_target}/")
+                            if len(_pre_html_cache) >= 50:
+                                _pre_html_cache.clear()
+                            _pre_html_cache[pre_target] = pre_html
                         pre_uid = ig.user_id(
                             pre_target, profile_html=pre_html)
                 except IGLookupRateLimit as e:
@@ -7599,13 +7681,22 @@ def _run_one_ig_detail(action_want: str,
                 f"Cancel, lalu jalankan lagi. Tidak dihitung "
                 f"gagal tugas, tidak ada yang dibatalkan bot.")
             return 2, "active_task", 0.0, 300.0
-        if _is_slot_gone_error(status, err) and idx < len(cand_list):
+        if _is_slot_gone_error(status, err):
+            if idx < len(cand_list):
+                log(f"slot tugas {task_id} keduluan orang ({err}), "
+                    f"langsung coba kandidat berikutnya")
+                continue
+            # v4.1 kandidat habis kena slot race: bukan gagal
+            # tugas, jeda 1-3 dtk lalu fetch lagi.
             log(f"slot tugas {task_id} keduluan orang ({err}), "
-                f"langsung coba kandidat berikutnya")
-            continue
+                f"kandidat habis, jeda singkat lalu fetch lagi")
+            return 2, "slot_gone", 0.0, _slot_fail_wait()
         log(f"start gagal HTTP {status}: {err}")
+        # v4.1 start gagal: aksi IG belum terkirim, jeda 1-3 dtk
+        # (network masuk backoff cmd_auto, wait 0).
         return 2, ("network" if status == 0 or status >= 500
-                   else "failed"), 0.0, 60.0
+                   else "failed"), 0.0, (0.0 if status == 0
+                   or status >= 500 else _slot_fail_wait())
     if not _start_ok:
         if token_failures and not lookup_failures:
             wait = _record_token_missing(st)
@@ -7623,11 +7714,11 @@ def _run_one_ig_detail(action_want: str,
         if invalid_failures:
             log(f"semua kandidat follow URL-nya bukan profil "
                 f"({invalid_failures}x, slot tidak terbakar), "
-                f"tunggu 60 detik")
-            return 2, "failed", 0.0, 60.0
+                f"jeda singkat lalu fetch lagi")
+            return 2, "slot_gone", 0.0, _slot_fail_wait()
         log("tidak ada kandidat yang berhasil di-start "
-            "(pre-resolve/slot), tunggu sebentar")
-        return 2, "failed", 0.0, 60.0
+            "(pre-resolve/slot), jeda singkat lalu fetch lagi")
+        return 2, "slot_gone", 0.0, _slot_fail_wait()
     _mark_active(st, task_id)
     full = started.get("task") or task
     task_reward = _reward(full) or _reward(task)
@@ -7792,17 +7883,52 @@ def _run_one_ig_detail(action_want: str,
 
     st["last_action_at"] = time.time()
     save_state(st)
-    try:
-        _sleep_countdown(_api_check_wait(), "jeda sebelum api-check")
-        with spinner("api-check ke pr.social..."):
-            status, res = pr.api_check(task_id)
-    except BaseException as e:
-        log(f"api-check gagal ({type(e).__name__}: {e}) -> cancel")
-        _cancel_or_record(pr, st, task_id, f"api-check {e}")
-        if isinstance(e, KeyboardInterrupt):
-            raise
-        return 2, "network", 0.0, 60.0
-    log(f"api-check: HTTP {status}, {result_text(res)}")
+    # v4.1 api-check retry 1-2x (jeda 5 dtk) khusus network/
+    # 5xx/unresolved sebelum cancel terverifikasi. Sekali tembak
+    # langsung cancel = reward hilang padahal server mungkin
+    # sudah menerima. Vonis eksplisit (ok/rejected/screenshot)
+    # tidak di-retry.
+    status, res = 0, {}
+    for _attempt in range(3):
+        try:
+            if _attempt == 0:
+                _sleep_countdown(_api_check_wait(),
+                                 "jeda sebelum api-check")
+            else:
+                _sleep_countdown(5.0, "jeda retry api-check")
+            with spinner("api-check ke pr.social..."):
+                status, res = pr.api_check(task_id)
+        except BaseException as e:
+            if isinstance(e, KeyboardInterrupt):
+                log(f"api-check gagal ({type(e).__name__}: {e}) "
+                    f"-> cancel")
+                _cancel_or_record(pr, st, task_id,
+                                  f"api-check {e}")
+                raise
+            log(f"api-check percobaan {_attempt + 1}/3 gagal "
+                f"({type(e).__name__}: {e})"
+                + (", retry" if _attempt < 2 else " -> cancel"))
+            status, res = 0, {"error": f"network: {e}"}
+            if _attempt < 2:
+                continue
+            _cancel_or_record(pr, st, task_id, f"api-check {e}")
+            return 2, "network", 0.0, 0.0
+        log(f"api-check: HTTP {status}, {result_text(res)}")
+        _code0 = str(res.get("code") or res.get("status")
+                     or "").lower()
+        _retryable = (status == 0 or status >= 500 or
+                      (_code0 not in ("rejected", "failed",
+                                      "cancelled", "canceled",
+                                      "attempts_exhausted",
+                                      "use_screenshot")
+                       and not _pr_response_ok(status, res)
+                       and "screenshot" not in
+                       json.dumps(res).lower()))
+        if _retryable and _attempt < 2:
+            log(f"api-check belum tuntas (HTTP {status}), "
+                f"retry {_attempt + 1}/2 sebelum cancel")
+            continue
+        break
     code = str(res.get("code") or res.get("status") or "").lower()
     if code not in ("rejected", "failed", "cancelled",
                     "canceled") and _pr_response_ok(status, res):
@@ -7842,11 +7968,12 @@ def _run_one_ig_detail(action_want: str,
             if isinstance(e, KeyboardInterrupt):
                 raise
             return 2, "failed", 0.0, 0.0
-    # api-check tidak tuntas: WAJIB cancel terverifikasi, jangan
-    # tinggalkan tugas started (risiko penalti/banned).
+    # api-check tidak tuntas sesudah retry: WAJIB cancel
+    # terverifikasi, jangan tinggalkan tugas started.
     ledger({"event": "web_check_unresolved", "task_id": task_id,
             "action": action, "reward": task_reward, "result": res})
-    log("api-check belum tuntas -> cancel terverifikasi")
+    log("api-check belum tuntas sesudah retry -> cancel "
+        "terverifikasi")
     _cancel_or_record(pr, st, task_id,
                       f"api-check unresolved HTTP {status} {code}")
     return 2, "failed", 0.0, 0.0
@@ -7932,11 +8059,23 @@ def _prefetch_next_follow_uid() -> None:
 
 
 def _sleep_with_prefetch(seconds: float, label: str) -> None:
-    """Jeda antar tugas sambil pre-resolve kandidat berikutnya."""
-    if seconds >= 20:
-        t0 = time.time()
-        _prefetch_next_follow_uid()
-        seconds = max(0.0, seconds - (time.time() - t0))
+    """Jeda antar tugas sambil pre-resolve kandidat berikutnya.
+    v4.1 prefetch jalan juga di Kilat (jeda pendek cukup buat
+    satu resolusi), deadline keras = sisa jeda + 5 dtk: prefetch
+    yang overrun dipotong dari jeda berikutnya secara jujur
+    (log), bukan diam-diam memakan tempo."""
+    if seconds >= 0.2:
+        t0 = time.monotonic()
+        _th = threading.Thread(target=_prefetch_next_follow_uid,
+                               daemon=True)
+        _th.start()
+        _th.join(seconds + 5)  # deadline keras sisa jeda +5
+        spent = time.monotonic() - t0
+        if _th.is_alive():
+            log(f"prefetch lewat deadline {seconds + 5:.1f}s, "
+                f"lanjut tanpa nunggu (thread latar selesai "
+                f"sendiri, hasil cache tetap kepakai)")
+        seconds = max(0.0, seconds - spent)
     if seconds > 0:
         _sleep_countdown(seconds, label)
 
@@ -8152,6 +8291,9 @@ def cmd_run_loop(args) -> int:
             log("loop berhenti: " + (_LAST_NO_TASKS_REASON
                 or "tidak ada tugas tersedia"))
             break
+        elif outcome == "slot_gone":
+            log("slot keduluan/pre-resolve skip (bukan gagal), "
+                "jeda singkat lalu kandidat berikutnya")
         else:
             failed += 1
             log(f"tugas gagal ({outcome}), lanjut tugas berikutnya "
@@ -8160,8 +8302,14 @@ def cmd_run_loop(args) -> int:
             _wd_checkpoint(force=True)
             _wd_last_at = i + 1
         if i + 1 < args.max:
-            _w, _lbl = _next_task_wait(load_state(), lo, hi)
-            _sleep_with_prefetch(_w, _lbl)
+            if outcome == "slot_gone" or \
+                    (outcome == "failed" and wait > 0):
+                _sleep_countdown(wait if wait > 0
+                                 else _slot_fail_wait(),
+                                 "jeda singkat slot/start gagal")
+            else:
+                _w, _lbl = _next_task_wait(load_state(), lo, hi)
+                _sleep_with_prefetch(_w, _lbl)
     if _wd_last_at != max(1, args.max):
         _wd_checkpoint(force=True)
     stats_box(done, failed, reward)
@@ -8214,7 +8362,7 @@ def cmd_auto(args) -> int:
     sukses = gagal = percobaan = 0
     dead_strikes = 0
     reward = 0.0
-    backoff = 60.0
+    backoff = random.uniform(15.0, 30.0)  # v4.1 mulai 15-30
     gagal_beruntun = 0
     error_beruntun = 0
     try:
@@ -8345,7 +8493,7 @@ def cmd_auto(args) -> int:
                 sukses += 1
                 reward += rew
                 session.record(True, rew)
-                backoff = 60.0
+                backoff = random.uniform(15.0, 30.0)
                 gagal_beruntun = 0
                 stats_box(sukses, gagal, reward, session=session)
                 if percobaan % 10 == 0:
@@ -8457,12 +8605,25 @@ def cmd_auto(args) -> int:
             elif outcome == "gap":
                 percobaan -= 1
                 _sleep_countdown(wait, "jeda minimum antar aksi")
+            elif outcome == "slot_gone":
+                # v4.1 balapan slot/pre-resolve skip: BUKAN gagal
+                # tugas, tidak masuk gagal beruntun, jeda 1-3 dtk.
+                percobaan -= 1
+                _sleep_countdown(wait if wait > 0
+                                 else _slot_fail_wait(),
+                                 "jeda singkat slot keduluan")
             elif outcome in ("network", "endpoint", "pending_cancel"):
                 gagal += 1
                 session.record(False)
                 gagal_beruntun += 1
-                log(f"{outcome}: retry backoff {int(backoff)}s")
-                _sleep_countdown(backoff, f"backoff {outcome}")
+                # v4.1 hormati wait dari bawah sebagai lantai
+                # (pending_cancel 300/endpoint 120 tetap), backoff
+                # sendiri mulai 15-30 + jitter, bukan 60/120/240
+                # persis robotik.
+                _bo = max(float(wait or 0), backoff) \
+                    + random.uniform(0, 5)
+                log(f"{outcome}: retry backoff {int(_bo)}s")
+                _sleep_countdown(_bo, f"backoff {outcome}")
                 backoff = min(backoff * 2, 300.0)
             else:  # failed: tugas sudah cancel terverifikasi
                 gagal += 1
@@ -8484,6 +8645,10 @@ def cmd_auto(args) -> int:
                         "(--istirahat-gagal aktif)")
                     _sleep_countdown(600, "istirahat gagal beruntun")
                     gagal_beruntun = 0
+                elif wait > 0:
+                    # v4.1 start gagal: aksi IG belum terkirim,
+                    # jeda 1-3 dtk dari bawah, bukan jeda penuh.
+                    _sleep_countdown(wait, "jeda singkat start gagal")
                 elif gagal_beruntun >= 5:
                     jeda_singkat = random.uniform(5, 15)
                     log(f"5x gagal beruntun (slot rebutan), jeda "
