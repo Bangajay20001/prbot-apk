@@ -4607,6 +4607,55 @@ def _reset_pr429() -> None:
     _PR429_STREAK = 0
 
 
+# v4.6 start 403 "Your follows are being checked. Please try
+# again in a few minutes" (screenshot Ajayy 2026-12-31 00:06):
+# rem server pr.social khusus follow. Dulu jatuh failed generik
+# jeda 1-3 dtk -> loop start follow nabrak terus, 0 sukses.
+# Sekarang outcome follows_checked (bukan failed), cooldown
+# follow TERPISAH persisten per profil (bukan cooldown umum,
+# biar Mix tetap bisa ambil like), 3 -> 5 -> 10 menit,
+# retry_after server dihormati persis, reset sesudah start
+# follow sukses.
+_FOLLOWS_CHECKED_WAITS = (180.0, 300.0, 600.0)
+
+
+def _is_follows_checked_error(status: int, err: str) -> bool:
+    low = str(err or "").lower()
+    return status == 403 and "follow" in low \
+        and "being checked" in low
+
+
+def _follows_checked_left(st: dict) -> float:
+    return max(0.0, float(st.get("follows_checked_until") or 0)
+               - time.time())
+
+
+def _record_follows_checked(st: dict, data=None) -> float:
+    """Catat cooldown follow persisten, return wait detik.
+    retry_after server dihormati persis; tanpa itu bertingkat
+    3 -> 5 -> 10 menit per kena beruntun."""
+    ra = _retry_after_seconds(data)
+    if ra is not None:
+        wait = ra
+    else:
+        streak = int(st.get("follows_checked_streak") or 0) + 1
+        st["follows_checked_streak"] = streak
+        wait = _FOLLOWS_CHECKED_WAITS[
+            min(streak - 1, len(_FOLLOWS_CHECKED_WAITS) - 1)]
+    st["follows_checked_until"] = time.time() + wait
+    save_state(st)
+    return wait
+
+
+def _clear_follows_checked(st: dict) -> None:
+    """Start follow sukses: streak + cooldown follow bersih."""
+    if st.get("follows_checked_streak") or \
+            st.get("follows_checked_until"):
+        st["follows_checked_streak"] = 0
+        st.pop("follows_checked_until", None)
+        save_state(st)
+
+
 def _enforce_task_take_gap(now: float | None = None) -> float:
     """v4.4 lantai 3 dtk HANYA sesudah start SUKSES/api-check
     (_mark_task_take di titik itu saja). Percobaan start yang
@@ -7431,7 +7480,26 @@ def _run_one_ig_detail(action_want: str,
             f"(tidak alih ke like; ganti menu 17 ke Mix/Like only "
             f"kalau mau tetap bakar)")
         return 2, "hourly_limit", 0.0, wait
-    like_only = temp_like_only and mode == "mix"
+    # v4.6 cooldown follow (403 follows being checked): Mix
+    # switch like saja selama cooldown, Follow only tunggu,
+    # Mix+Tanpa like tidak ada aksi boleh = tunggu juga.
+    fc_left = _follows_checked_left(st)
+    fc_like_only = False
+    if fc_left > 0 and mode == "follow":
+        log(f"mode Follow only: follow lagi dicek server "
+            f"(403 follows being checked), tunggu "
+            f"{int(fc_left)}s (tidak loop start, tidak alih "
+            f"ke like; ganti menu 17 ke Mix kalau mau tetap "
+            f"bakar like)")
+        return 2, "follows_checked", 0.0, fc_left
+    if fc_left > 0 and mode == "mix" and tanpa_like_eff:
+        log(f"follow lagi dicek server (403 follows being "
+            f"checked) + Tanpa like ON: tidak ada aksi yang "
+            f"boleh, tunggu {int(fc_left)}s")
+        return 2, "follows_checked", 0.0, fc_left
+    if fc_left > 0 and mode == "mix":
+        fc_like_only = True
+    like_only = (temp_like_only or fc_like_only) and mode == "mix"
     log(f"mode aksi: {_action_mode_label(mode)}"
         + (" (menimpa Tanpa like ON)" if mode == "like"
            and tanpa_like else "")
@@ -7529,11 +7597,17 @@ def _run_one_ig_detail(action_want: str,
     if like_only:
         tasks = [t for t in tasks if _norm_action(t) == "like"]
         if tasks:
-            sisa = int((float(st.get("like_only_until") or 0)
-                        - time.time()) // 60)
-            log(f"mode like-only sementara (follow kena "
-                f"feedback_required, coba follow lagi "
-                f"~{max(sisa, 0)} menit lagi)")
+            if fc_like_only:
+                sisa = int(_follows_checked_left(st) // 60)
+                log(f"mode like-only sementara (403 follows "
+                    f"lagi dicek server, switch like, coba "
+                    f"follow lagi ~{max(sisa, 0)} menit lagi)")
+            else:
+                sisa = int((float(st.get("like_only_until") or 0)
+                            - time.time()) // 60)
+                log(f"mode like-only sementara (follow kena "
+                    f"feedback_required, coba follow lagi "
+                    f"~{max(sisa, 0)} menit lagi)")
     if not tasks:
         total = sum(bd.values())
         log(f"tugas tersedia: {_breakdown_text(bd)}")
@@ -7794,12 +7868,28 @@ def _run_one_ig_detail(action_want: str,
                        else "slot_gone"), 0.0, wait
         if _pr_response_ok(status, started, allow_task=True):
             _reset_pr429()
+            if action == "follow":
+                _clear_follows_checked(st)  # v4.6 reset streak
             _mark_task_take()  # v4.4 lantai 3 dtk dari start sukses
             _start_ok = True
             break
         err = str(started.get("error") or "")
         ledger({"event": "web_start_failed", "task_id": task_id,
                 "action": action, "detail": err})
+        if _is_follows_checked_error(status, err):
+            # v4.6 rem server khusus follow: bukan failed,
+            # tidak dihitung gagal, task di-blacklist sesi,
+            # cooldown follow persisten. Mix switch like di
+            # run berikutnya, Follow only tunggu (cmd_auto).
+            _blacklist_slot_taken(task_id)
+            wait = _record_follows_checked(st, started)
+            log(f"403 follows lagi dicek server, tunggu "
+                f"{wait / 60:g} menit"
+                + (" / switch like" if mode == "mix"
+                   and not tanpa_like_eff else "")
+                + f" (bukan gagal tugas, task {task_id} "
+                  f"di-blacklist sesi)")
+            return 2, "follows_checked", 0.0, wait
         if _is_pr_suspend_signal(status, err):
             _mark_suspended(st, f"pr.social start HTTP {status}: "
                             f"{err}", "pr-start-402")
@@ -8499,6 +8589,15 @@ def cmd_run_loop(args) -> int:
             log("loop berhenti: " + (_LAST_NO_TASKS_REASON
                 or "tidak ada tugas tersedia"))
             break
+        elif outcome == "follows_checked":
+            if mode == "mix":
+                log("follows lagi dicek server (bukan gagal), "
+                    "switch like selama cooldown")
+            else:
+                log(f"STOP loop: follows lagi dicek server, "
+                    f"tunggu {int(wait)}s (bukan gagal); pakai "
+                    f"mode auto/Mix kalau mau lanjut sendiri")
+                break
         elif outcome == "slot_gone":
             log("slot keduluan/pre-resolve skip (bukan gagal), "
                 "jeda singkat lalu kandidat berikutnya")
@@ -8510,7 +8609,12 @@ def cmd_run_loop(args) -> int:
             _wd_checkpoint(force=True)
             _wd_last_at = i + 1
         if i + 1 < args.max:
-            if outcome == "slot_gone" or \
+            if outcome == "follows_checked":
+                # Mix switch like: jeda singkat saja, cooldown
+                # follow jalan di state, bukan tidur penuh.
+                _sleep_countdown(_slot_fail_wait(),
+                                 "switch like, follows dicek")
+            elif outcome == "slot_gone" or \
                     (outcome == "failed" and wait > 0):
                 _sleep_countdown(wait if wait > 0
                                  else _slot_fail_wait(),
@@ -8601,7 +8705,7 @@ def cmd_auto(args) -> int:
         f"+ lantai jeda server 3s antar ambil task "
         f"(preset {lo}-{hi}s), "
         f"{'tanpa batas' if not max_n else f'maks {max_n} tugas'}, "
-        f"STOP berhenti bersih. Di Termux pakai termux-wake-lock "
+        f"Ctrl+C berhenti bersih. Di Termux pakai termux-wake-lock "
         f"biar HP tidak tidur.")
     if brutal_awet_enabled(args):
         log("mode Brutal+Awet ON: burst 8-12 tugas + micro-pause "
@@ -8813,6 +8917,28 @@ def cmd_auto(args) -> int:
                     f"(tidak dihitung gagal, bukan cookie mati)")
                 _wd_checkpoint()
                 _sleep_countdown(tunggu, "cooldown token dtsg")
+            elif outcome == "follows_checked":
+                # v4.6 bukan gagal: Mix+like boleh langsung
+                # lanjut (run berikutnya switch like selama
+                # cooldown follow), Follow only/Tanpa like
+                # tunggu cooldown selesai, jangan loop start.
+                percobaan -= 1
+                gagal_beruntun = 0
+                _tanpa = bool(getattr(args, "tanpa_like", False)) \
+                    or bool(load_state().get("tanpa_like"))
+                if mode == "mix" and not _tanpa:
+                    log(f"follows lagi dicek server, switch "
+                        f"like selama cooldown {int(wait)}s "
+                        f"(tidak dihitung gagal)")
+                    _sleep_countdown(_slot_fail_wait(),
+                                     "switch like, follows dicek")
+                else:
+                    log(f"follows lagi dicek server, tunggu "
+                        f"{int(wait)}s (tidak dihitung gagal, "
+                        f"tidak loop start)")
+                    _wd_checkpoint()
+                    _sleep_countdown(wait,
+                                     "cooldown follows dicek server")
             elif outcome == "gap":
                 percobaan -= 1
                 _sleep_countdown(wait, "jeda minimum antar aksi")
@@ -9277,7 +9403,7 @@ def main() -> int:
                          "Like only menimpanya)")
     _add_action_mode_args(lp)
     ap = sub.add_parser("auto", help="FULL AUTO loop tanpa batas "
-                        "(STOP berhenti bersih)")
+                        "(Ctrl+C berhenti bersih)")
     ap.add_argument("--max", type=int, default=0,
                     help="batas tugas (default 0 = tanpa batas)")
     ap.add_argument("--jeda", type=parse_jeda, default=(120, 240),
