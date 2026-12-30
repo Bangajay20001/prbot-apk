@@ -40,7 +40,7 @@ Mode:
   profil          profil multi-akun (list/pilih/tambah nama)
   info-akun       suspend + freeze + tugas max (menu 18)
   dashboard       dashboard LIVE review/cair/sukses (menu 15;
-                  --once = tampil sekali, Ctrl+C balik menu)
+                  --once = tampil sekali, STOP balik menu)
   dry-run         simulasi alur tanpa network aksi & tanpa ambil order
 
 Guardrail (pelajaran 2026-12-15..17, 2 IG mati):
@@ -1162,7 +1162,7 @@ def _dashboard_lines(data: dict, detik_lagi: int | None = None) -> list:
                       f"cek server tiap 30 detik", ("dim",)))
     if detik_lagi is not None:
         lines.append((f"Refresh    : layar {detik_lagi} detik lagi, "
-                      f"Ctrl+C balik menu", ("dim",)))
+                      f"STOP balik menu", ("dim",)))
     if data.get("debug") and _LAST_STATS_DEBUG:
         lines.append((f"Debug      : {_LAST_STATS_DEBUG}", ("dim",)))
     if data.get("error"):
@@ -1175,7 +1175,7 @@ def cmd_dashboard(args=None) -> int:
     """Dashboard LIVE review/cair/sukses (menu 15).
 
     Redraw layar tiap 5 detik, cek balance/summary server tiap
-    30 detik (read-only, tidak ambil tugas). Ctrl+C balik menu.
+    30 detik (read-only, tidak ambil tugas). STOP balik menu.
     --once = tampil sekali (buat tes)."""
     once = bool(getattr(args, "once", False)) if args else False
     data = _fetch_dashboard()
@@ -1909,9 +1909,32 @@ def _prune_baselines() -> None:
         _STATE_BASELINES.pop(key, None)
 
 
+def _clear_legacy_hourly_cooldown(st: dict) -> bool:
+    """v4.3.1 migrasi sekali jalan: cooldown hourly_limit lama
+    (handler pra-v4.3 nebak 60 menit) dibersihkan. Cooldown
+    risky/IG block-challenge/suspend/getOrder TIDAK disentuh."""
+    reason = str(st.get("cooldown_reason") or "")
+    low = reason.lower()
+    if "hourly limit" not in low and "hourly_limit" not in low:
+        return False
+    if any(k in low for k in ("ig block", "ig blocked", "challenge",
+                              "risky", "contactpoint", "suspend",
+                              "getorder")):
+        return False
+    left = max(0.0, float(st.get("cooldown_until", 0) or 0)
+               - time.time())
+    st.pop("cooldown_until", None)
+    st.pop("cooldown_reason", None)
+    _write_state_domains(dict(st))
+    log(f"cooldown hourly_limit lama (sisa {int(left)}s) "
+        "dibersihkan — handler lama, server cuma jeda 3 detik")
+    return True
+
+
 def load_state() -> dict:
     with _STATE_LOCK:
         st = _StateDict(_load_state_disk())
+        _clear_legacy_hourly_cooldown(st)
         # Baseline PER OBJEK, dibersihkan weakref saat objek mati
         # — TIDAK FIFO evict (v4.0: eviction menghidupkan suspend
         # yang sudah di-reset lewat objek basi).
@@ -6221,7 +6244,7 @@ def _pending_cancel_ids(st: dict) -> list:
 
 def _mark_active(st: dict, task_id) -> None:
     """Catat tugas aktif di state SEGERA setelah start sukses, supaya
-    crash/Ctrl+C/HP mati pun run berikutnya tahu ada yang nyangkut."""
+    crash/STOP/HP mati pun run berikutnya tahu ada yang nyangkut."""
     st["active_task_id"] = task_id
     save_state(st)
 
@@ -7931,7 +7954,7 @@ def _run_one_ig_detail(action_want: str,
                 "action": action, "detail": str(e)})
         return 3, "blocked", 0.0, cd
     except BaseException as e:
-        # Exception APA PUN termasuk Ctrl+C (KeyboardInterrupt):
+        # Exception APA PUN termasuk STOP (KeyboardInterrupt):
         # tugas wajib dibatalkan terverifikasi sebelum keluar.
         log(f"aksi gagal ({type(e).__name__}: {e}) -> cancel")
         _cancel_or_record(pr, st, task_id,
@@ -8171,7 +8194,7 @@ def _sleep_countdown(seconds: float, label: str) -> None:
         left = total
         log(f"{label}: tunggu {int(left)}s "
             f"({int(left) // 60}m{int(left) % 60:02d}d), "
-            f"Ctrl+C berhenti")
+            f"STOP berhenti")
         _last_log = left
         while left > 0:
             _check_stop()
@@ -8419,7 +8442,7 @@ def _write_worker_state(sukses=0, gagal=0, reward=0.0, percobaan=0,
 
 
 def cmd_auto(args) -> int:
-    """FULL AUTO: loop tanpa batas sampai Ctrl+C (atau --max N).
+    """FULL AUTO: loop tanpa batas sampai STOP (atau --max N).
 
     Follow dulu, like hanya kalau follow kosong (atau skip total
     dengan --tanpa-like), comment selalu skip
@@ -8428,7 +8451,7 @@ def cmd_auto(args) -> int:
     challenge/cooldown/hourly-limit = tunggu cooldown lalu lanjut
     sendiri. Error network/endpoint = retry backoff. Setiap
     kegagalan setelah start sudah cancel terverifikasi di dalam
-    _run_one_web_detail; Ctrl+C di tengah tugas pun cancel dulu
+    _run_one_web_detail; STOP di tengah tugas pun cancel dulu
     sebelum keluar, dan di sini dibersihkan sekali lagi."""
     _lock_run_profile(force=True)
     lo, hi = getattr(args, "jeda", (120, 240)) or (120, 240)
@@ -8799,7 +8822,7 @@ def _prompt_auto_jeda() -> tuple[int, int] | None:
 
     0 Kilat 5-15, 1 Brutal 15-30, 2 Cepat 45-90, 3 Aman 120-240,
     4 Custom. Enter = pilihan terakhir (belum pernah pilih = Aman).
-    Pilihan disimpan ke state. 9/Ctrl+C = batal, kembali menu."""
+    Pilihan disimpan ke state. 9/STOP = batal, kembali menu."""
     last = _last_auto_jeda()
     default = last or AUTO_JEDA_PRESETS["3"][1]
     print()
@@ -9071,7 +9094,7 @@ def cmd_menu(args) -> int:
         except KeyboardInterrupt:
             _MENU_STATS_CACHE.update(at=0.0, data=None)
             print("\nDibatalkan.")
-            # Balik dari Auto/run yang di-Ctrl+C pun saldo bisa
+            # Balik dari Auto/run yang di-STOP pun saldo bisa
             # sudah lewat ambang: cek auto-WD sekali sebelum redraw.
             if mode in ("auto", "run-one", "run-loop"):
                 _menu_refresh_balance_wd(force=True)
@@ -9189,7 +9212,7 @@ def main() -> int:
                     default="list")
     pf.add_argument("nama", nargs="?", default=None)
     db = sub.add_parser("dashboard", help="dashboard LIVE "
-                        "review/cair/sukses (Ctrl+C berhenti)")
+                        "review/cair/sukses (STOP berhenti)")
     db.add_argument("--once", action="store_true",
                     help="tampil sekali saja, tanpa loop live")
     db.add_argument("--debug", action="store_true",
