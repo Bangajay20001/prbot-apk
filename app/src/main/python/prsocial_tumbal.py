@@ -4608,17 +4608,63 @@ def _reset_pr429() -> None:
 
 
 def _enforce_task_take_gap(now: float | None = None) -> float:
-    """Tahan start berikutnya sampai >=3 dtk sesudah start/
-    api-check sebelumnya; tidur sisa jedanya saja. Return detik
-    yang ditunggu (buat tes)."""
-    global _LAST_TASK_TAKE_TS
+    """v4.4 lantai 3 dtk HANYA sesudah start SUKSES/api-check
+    (_mark_task_take di titik itu saja). Percobaan start yang
+    gagal slot-taken TIDAK memperbarui timestamp: kandidat
+    berikutnya langsung dicoba tanpa jeda, seperti pra-v4.3.
+    Server protes 429 = handler _pr429_wait yang menahan."""
     now = time.time() if now is None else now
+    if not _LAST_TASK_TAKE_TS:
+        return 0.0
     wait = _TASK_TAKE_GAP - (now - _LAST_TASK_TAKE_TS)
-    if _LAST_TASK_TAKE_TS and wait > 0:
+    if wait > 0:
         _sleep_countdown(wait, "jeda server 3 detik antar ambil task")
-        now = time.time()
-    _LAST_TASK_TAKE_TS = now
-    return max(0.0, wait) if _LAST_TASK_TAKE_TS else 0.0
+        return wait
+    return 0.0
+
+
+# v4.4 blacklist ID slot-taken sesi: in-memory per profil,
+# TTL 15 menit, bukan persisten (slot bisa buka lagi, sesi
+# baru bersih), tidak dihitung gagal tugas/gagal beruntun.
+_SLOT_TAKEN_BL: dict = {}
+
+
+def _blacklist_slot_taken(task_id) -> None:
+    now = time.time()
+    bl = {k: v for k, v in _SLOT_TAKEN_BL.items() if v > now}
+    bl[f"{active_profile()}|{task_id}"] = now + 15 * 60
+    _SLOT_TAKEN_BL.clear()
+    _SLOT_TAKEN_BL.update(bl)
+
+
+def _slot_taken_blacklisted(task_id) -> bool:
+    return float(_SLOT_TAKEN_BL.get(
+        f"{active_profile()}|{task_id}") or 0) > time.time()
+
+
+def _sort_candidates(tasks: list) -> list:
+    """v4.4 follow dulu; di dalam aksi sama, reward selisih
+    <=$0.0005 dari terbesar = bucket nyaris sama, ID terbesar
+    (paling segar) duluan. Reward jauh lebih besar tetap menang."""
+    out = []
+    for action in ("follow", "like"):
+        group = sorted(
+            (t for t in tasks if _norm_action(t) == action),
+            key=lambda t: -_reward(t))
+        i = 0
+        while i < len(group):
+            top = _reward(group[i])
+            j = i
+            while j < len(group) and \
+                    top - _reward(group[j]) <= 0.0005:
+                j += 1
+            out.extend(sorted(
+                group[i:j],
+                key=lambda t: -(int(t.get("id") or 0)
+                                if str(t.get("id") or "").isdigit()
+                                else 0)))
+            i = j
+    return out
 
 
 def _mark_task_take() -> None:
@@ -6244,7 +6290,7 @@ def _pending_cancel_ids(st: dict) -> list:
 
 def _mark_active(st: dict, task_id) -> None:
     """Catat tugas aktif di state SEGERA setelah start sukses, supaya
-    crash/STOP/HP mati pun run berikutnya tahu ada yang nyangkut."""
+    crash/Ctrl+C/HP mati pun run berikutnya tahu ada yang nyangkut."""
     st["active_task_id"] = task_id
     save_state(st)
 
@@ -7533,8 +7579,7 @@ def _run_one_ig_detail(action_want: str,
     # follow kosong — endpoint like mati di lapangan, cancel memang
     # terkonfirmasi tapi buang slot+waktu. Di dalam aksi yang sama:
     # reward terbesar.
-    tasks.sort(key=lambda t: (0 if _norm_action(t) == "follow" else 1,
-                              -_reward(t)))
+    tasks = _sort_candidates(tasks)  # v4.4 bucket reward+segar
     # Rebutan slot: start gagal karena slot diambil orang lain =
     # langsung coba kandidat berikutnya (maks 3), bukan pulang
     # tangan kosong menunggu jeda antar tugas.
@@ -7545,6 +7590,8 @@ def _run_one_ig_detail(action_want: str,
                   if _norm_action(t) == "follow"][:12]
                  + [t for t in tasks
                     if _norm_action(t) == "like"][:8])
+    cand_list = [t for t in cand_list
+                 if not _slot_taken_blacklisted(t.get("id"))]
     # v3.5: tugas blacklist token tidak dipilih lagi (45 menit).
     _bl_before = len(cand_list)
     cand_list = [t for t in cand_list
@@ -7578,6 +7625,8 @@ def _run_one_ig_detail(action_want: str,
             f"blacklist gagal generik sementara")
     lookup_failures = 0
     token_failures = 0
+    _slot_taken_streak = 0  # v4.4 fetch ulang setelah 3 beruntun
+    _fetch_rounds = 1       # maks 4 putaran fetch per run-one
     _pre_html_cache = globals().setdefault("_PRE_HTML_CACHE", {})
     invalid_failures = 0
     active_free_tried = False
@@ -7745,6 +7794,7 @@ def _run_one_ig_detail(action_want: str,
                        else "slot_gone"), 0.0, wait
         if _pr_response_ok(status, started, allow_task=True):
             _reset_pr429()
+            _mark_task_take()  # v4.4 lantai 3 dtk dari start sukses
             _start_ok = True
             break
         err = str(started.get("error") or "")
@@ -7785,6 +7835,58 @@ def _run_one_ig_detail(action_want: str,
                 f"gagal tugas, tidak ada yang dibatalkan bot.")
             return 2, "active_task", 0.0, 300.0
         if _is_slot_gone_error(status, err):
+            _blacklist_slot_taken(task_id)
+            _slot_taken_streak += 1
+            if _slot_taken_streak >= 3 and _fetch_rounds < 4:
+                # v4.4 daftar basi: fetch segar, task baru masuk
+                # terlihat, ID slot-taken di-blacklist sesi.
+                _fetch_rounds += 1
+                _slot_taken_streak = 0
+                log(f"slot keduluan 3x beruntun, fetch ulang "
+                    f"kandidat segar (putaran {_fetch_rounds}/4)")
+                _astatus, raw_tasks, counts = \
+                    _fetch_available(pr, want)
+                _fe = _fetch_error_outcome(_astatus)
+                if _fe:
+                    return _fe
+                _fresh = [t for t in raw_tasks
+                          if _norm_action(t) in ("follow", "like")]
+                if mode in ("follow", "like"):
+                    _fresh = [t for t in _fresh
+                              if _norm_action(t) == mode]
+                elif tanpa_like_eff:
+                    _fresh = [t for t in _fresh
+                              if _norm_action(t) != "like"]
+                if follow_capped:
+                    _fresh = [t for t in _fresh
+                              if _norm_action(t) != "follow"]
+                if like_capped:
+                    _fresh = [t for t in _fresh
+                              if _norm_action(t) != "like"]
+                if like_only:
+                    _fresh = [t for t in _fresh
+                              if _norm_action(t) == "like"]
+                _fresh = _sort_candidates(_fresh)
+                cand_list = (
+                    [t for t in _fresh
+                     if _norm_action(t) == "follow"][:12]
+                    + [t for t in _fresh
+                       if _norm_action(t) == "like"][:8])
+                cand_list = [
+                    t for t in cand_list
+                    if not _slot_taken_blacklisted(t.get("id"))
+                    and not _token_blacklisted(
+                        st, t.get("id"),
+                        target_username_safe(_task_url(t) or ""))
+                    and not _generic_blacklisted(
+                        st, t.get("id"),
+                        target_username_safe(_task_url(t) or ""))]
+                idx = 0
+                if cand_list:
+                    continue
+                log("fetch ulang: tidak ada kandidat segar, "
+                    "jeda singkat lalu fetch lagi")
+                return 2, "slot_gone", 0.0, _slot_fail_wait()
             if idx < len(cand_list):
                 log(f"slot tugas {task_id} keduluan orang ({err}), "
                     f"langsung coba kandidat berikutnya")
@@ -7954,7 +8056,7 @@ def _run_one_ig_detail(action_want: str,
                 "action": action, "detail": str(e)})
         return 3, "blocked", 0.0, cd
     except BaseException as e:
-        # Exception APA PUN termasuk STOP (KeyboardInterrupt):
+        # Exception APA PUN termasuk Ctrl+C (KeyboardInterrupt):
         # tugas wajib dibatalkan terverifikasi sebelum keluar.
         log(f"aksi gagal ({type(e).__name__}: {e}) -> cancel")
         _cancel_or_record(pr, st, task_id,
@@ -8147,9 +8249,11 @@ def _prefetch_next_follow_uid() -> None:
                                                    page=20,
                                                    max_tasks=20)
         ig = ig_from_cookie()
-        for t in tasks:
+        for t in _sort_candidates(tasks):
             if _norm_action(t) != "follow":
                 continue
+            if _slot_taken_blacklisted(t.get("id")):
+                continue  # v4.4 prefetch skip kandidat basi
             url = _task_url(t)
             target = target_username_safe(url)
             if not target or ig._uid_cached(target):
@@ -8194,7 +8298,7 @@ def _sleep_countdown(seconds: float, label: str) -> None:
         left = total
         log(f"{label}: tunggu {int(left)}s "
             f"({int(left) // 60}m{int(left) % 60:02d}d), "
-            f"STOP berhenti")
+            f"Ctrl+C berhenti")
         _last_log = left
         while left > 0:
             _check_stop()
@@ -8442,7 +8546,7 @@ def _write_worker_state(sukses=0, gagal=0, reward=0.0, percobaan=0,
 
 
 def cmd_auto(args) -> int:
-    """FULL AUTO: loop tanpa batas sampai STOP (atau --max N).
+    """FULL AUTO: loop tanpa batas sampai Ctrl+C (atau --max N).
 
     Follow dulu, like hanya kalau follow kosong (atau skip total
     dengan --tanpa-like), comment selalu skip
@@ -8451,7 +8555,7 @@ def cmd_auto(args) -> int:
     challenge/cooldown/hourly-limit = tunggu cooldown lalu lanjut
     sendiri. Error network/endpoint = retry backoff. Setiap
     kegagalan setelah start sudah cancel terverifikasi di dalam
-    _run_one_web_detail; STOP di tengah tugas pun cancel dulu
+    _run_one_web_detail; Ctrl+C di tengah tugas pun cancel dulu
     sebelum keluar, dan di sini dibersihkan sekali lagi."""
     _lock_run_profile(force=True)
     lo, hi = getattr(args, "jeda", (120, 240)) or (120, 240)
@@ -8822,7 +8926,7 @@ def _prompt_auto_jeda() -> tuple[int, int] | None:
 
     0 Kilat 5-15, 1 Brutal 15-30, 2 Cepat 45-90, 3 Aman 120-240,
     4 Custom. Enter = pilihan terakhir (belum pernah pilih = Aman).
-    Pilihan disimpan ke state. 9/STOP = batal, kembali menu."""
+    Pilihan disimpan ke state. 9/Ctrl+C = batal, kembali menu."""
     last = _last_auto_jeda()
     default = last or AUTO_JEDA_PRESETS["3"][1]
     print()
@@ -9094,7 +9198,7 @@ def cmd_menu(args) -> int:
         except KeyboardInterrupt:
             _MENU_STATS_CACHE.update(at=0.0, data=None)
             print("\nDibatalkan.")
-            # Balik dari Auto/run yang di-STOP pun saldo bisa
+            # Balik dari Auto/run yang di-Ctrl+C pun saldo bisa
             # sudah lewat ambang: cek auto-WD sekali sebelum redraw.
             if mode in ("auto", "run-one", "run-loop"):
                 _menu_refresh_balance_wd(force=True)
@@ -9212,7 +9316,7 @@ def main() -> int:
                     default="list")
     pf.add_argument("nama", nargs="?", default=None)
     db = sub.add_parser("dashboard", help="dashboard LIVE "
-                        "review/cair/sukses (STOP berhenti)")
+                        "review/cair/sukses (Ctrl+C berhenti)")
     db.add_argument("--once", action="store_true",
                     help="tampil sekali saja, tanpa loop live")
     db.add_argument("--debug", action="store_true",
