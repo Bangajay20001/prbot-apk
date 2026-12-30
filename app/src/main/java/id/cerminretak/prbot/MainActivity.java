@@ -29,7 +29,8 @@ public class MainActivity extends Activity {
  ScrollView[] panels=new ScrollView[5]; Button[] navBtns=new Button[5];
  Button[] speedBtns=new Button[5],modeBtns=new Button[3],logFilterBtns=new Button[4];
  int customJedaMin=20,customJedaMax=45,logShownCap=120; long logReadBytes=512000; Button logMoreBtn;
- LinearLayout logCards,profileCards;
+ LinearLayout logCards,profileCards,accountTabs;
+ TextView accountPanel;
  int speedIdx=1,modeIdx=0,curPanel=0,logFilter=0;
  String logQuery=""; List<String[]> logEntries=new ArrayList<>();
  boolean loadingSettings=false,dashBusy=false,pendingStart=false;
@@ -502,6 +503,25 @@ public class MainActivity extends Activity {
  void buildAkun(LinearLayout d){
   d.addView(tv("CONTROL CENTER  •  Workspace / Saldo & Akun",11,PURPLE,true));
   screenHead(d,"Saldo & Akun","wallet, profil & setup terpisah","◎");
+  // v4.2 tab Akun terpisah: satu tab = satu akun/profil,
+  // config/log/saldo/status/setting tidak nyampur antar tab.
+  section(d,"Tab Akun");
+  HorizontalScrollView hsv=new HorizontalScrollView(this);
+  hsv.setHorizontalScrollBarEnabled(false);
+  accountTabs=row();hsv.addView(accountTabs);d.addView(hsv);
+  LinearLayout ap=card(d);
+  accountPanel=tv("Memuat akun…",13,INK,false);ap.addView(accountPanel);
+  LinearLayout aacts=row();
+  Button aRun=btn("▶ JALANKAN",GREEN,Color.WHITE);
+  Button aSetup=btn("SETUP akun ini",CARD,INK);
+  aacts.addView(aRun,new LinearLayout.LayoutParams(0,-2,1));
+  aacts.addView(aSetup,new LinearLayout.LayoutParams(0,-2,1));
+  ap.addView(aacts);
+  aRun.setOnClickListener(v->startBot());
+  aSetup.setOnClickListener(v->toast(
+   "Setup di bawah hanya buat tab akun aktif ini"));
+  d.addView(tv("Satu akun jalan dalam satu waktu. Ganti tab saat "
+   +"jalan wajib STOP dulu.",11,MUT,false));
   String[] wlabels={"TOTAL SALDO","PENDING REVIEW $","TOTAL DITARIK","HARI INI"};
   for(int rI=0;rI<2;rI++){LinearLayout r=row();
    for(int cI=0;cI<2;cI++){int i=rI*2+cI;
@@ -612,11 +632,11 @@ public class MainActivity extends Activity {
   cek.setOnClickListener(v->{toast("Cek sesi pr.social + IG…");
    bg(()->{String cc=py("check_session",getFilesDir().getAbsolutePath());
     h.post(()->{toast(cc);refreshDash(true);refreshProfiles();});});});
-  String ver="4.1";
+  String ver="4.2";
   try{ver=getPackageManager().getPackageInfo(
     getPackageName(),0).versionName;}catch(Exception ignored){}
   d.addView(tv("Rename / hapus / reset suspend per profil di kartu profil di atas. "
-   +"Versi "+ver+": satu lock eksekusi Auto/manual, toggle Token/Cookie OFF berlaku live, STOP generasi + commit, setting save serial ber-ack, riwayat paging, meta antrean tampil, label sinkron/alert jujur, Auto-WD belum terverifikasi live. Update install menimpa, config aman.",
+   +"Versi "+ver+": tab Akun terpisah per profil (config/log/saldo/status/setting sendiri-sendiri, satu akun jalan dalam satu waktu, ganti tab wajib STOP), Kilat v4.1, Auto-WD belum terverifikasi live. Update install menimpa, config aman.",
    11,MUT,false));
  }
 
@@ -952,6 +972,54 @@ public class MainActivity extends Activity {
   if(!perr.isEmpty())throw new Exception(perr);
   JSONArray arr=o.optJSONArray("profiles");
   h.post(()->{if(seq!=profilesSeq)return;profileCards.removeAllViews();
+   // v4.2 bangun tab strip + panel akun aktif dari data sama
+   try{if(accountTabs!=null){accountTabs.removeAllViews();
+    for(int i=0;i<arr.length();i++){JSONObject p=arr.getJSONObject(i);
+     final String nm=p.optString("name");
+     boolean aktif=p.optBoolean("active");
+     Button tb=btn((aktif?"● ":"")+nm,aktif?BLUE:CARD,
+      aktif?Color.WHITE:INK);tb.setTextSize(13);
+     LinearLayout.LayoutParams tlp=new LinearLayout.LayoutParams(-2,-2);
+     tlp.setMargins(0,dp(4),dp(8),dp(4));accountTabs.addView(tb,tlp);
+     tb.setOnClickListener(v->{if(aktif)return;
+      if(anyRunning()){toast("STOP "+runningLabel()
+       +" dulu sebelum ganti tab akun");return;}
+      bg(()->{String rr=py("switch_profile_bridge",
+        getFilesDir().getAbsolutePath(),nm);
+       h.post(()->{toast(rr);
+        if(rr.startsWith("Profil aktif")){
+         settingsLoaded=false;lockSettingsControls(false);}
+        refreshProfiles();refreshDash(true);loadSettings();});});});
+     if(aktif&&accountPanel!=null){
+      JSONArray jd=p.optJSONArray("jeda");
+      String jeda=jd!=null&&jd.length()>=2
+       ?jd.optInt(0)+"–"+jd.optInt(1)+"s":"-";
+      int cool=p.optInt("cooldown_sisa",0);
+      accountPanel.setText("Akun aktif: "+nm
+       +"\nIG: "+(p.optString("username").isEmpty()
+         ?"belum setup":"@"+p.optString("username"))
+       +"\nStatus: "+p.optString("status")
+       +(cool>0?" ("+(cool/60)+" mnt lagi)":"")
+       +"\nMode: "+p.optString("mode","mix")
+       +" • Jeda: "+jeda
+       +(p.optBoolean("brutal")?" • Brutal+Awet":"")
+       +(p.optBoolean("tanpa_like")?" • Tanpa like":"")
+       +"\nSaldo/log/setting di layar ini punya tab "+nm+" saja.");}}
+    Button addT=btn("+ Akun",CARD,PURPLE);addT.setTextSize(13);
+    LinearLayout.LayoutParams alp=new LinearLayout.LayoutParams(-2,-2);
+    alp.setMargins(0,dp(4),0,dp(4));accountTabs.addView(addT,alp);
+    addT.setOnClickListener(v->{EditText in=
+      field("Nama akun baru (mis. tumbak2)",false);
+     new AlertDialog.Builder(this).setTitle("Tambah Akun")
+      .setView(in).setMessage(
+       "Tab baru kosong, tidak mewarisi config akun lain.")
+      .setPositiveButton("Tambah",(dlg,w)->{
+       String nm=in.getText().toString();
+       bg(()->{String rr=py("add_profile",
+         getFilesDir().getAbsolutePath(),nm);
+        h.post(()->{toast(rr);refreshProfiles();});});})
+      .setNegativeButton("Batal",null).show();});}}
+   catch(Exception ignored){}
    try{for(int i=0;i<arr.length();i++){JSONObject p=arr.getJSONObject(i);
     final String nm=p.optString("name");
     boolean aktif=p.optBoolean("active");

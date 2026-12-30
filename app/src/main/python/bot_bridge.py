@@ -522,14 +522,25 @@ def profiles_json(files_dir):
             cfg = json.loads(bot.config_file(name).read_text())
         except Exception:
             cfg = {}
-        susp = bool(bot._suspended_info(bot._profile_state(name)))
+        st = bot._profile_state(name)
+        susp = bool(bot._suspended_info(st))
         miss = _missing(cfg)
+        cool = max(0, int(float(st.get("cooldown_until") or 0)
+                           - time.time()))
         rows.append({"name": name, "active": name == aktif,
                      "username": cfg.get("IG_USERNAME", ""),
                      "config": bot.config_file(name).exists(),
                      "suspended": susp, "missing": miss,
+                     # v4.2 tab Akun: setting/status per tab
+                     "mode": bot.action_mode(st),
+                     "jeda": list(st.get("auto_jeda") or [15, 30]),
+                     "brutal": bool(st.get("brutal_awet", True)),
+                     "tanpa_like": bool(st.get("tanpa_like", False)),
+                     "cooldown_sisa": cool,
                      "status": "SUSPEND" if susp else
-                     ("Config lengkap" if not miss else "Belum setup")})
+                     ("Cooldown" if cool > 0 else
+                      ("Config lengkap" if not miss
+                       else "Belum setup"))})
     return json.dumps({"active": aktif, "profiles": rows})
 
 def switch_profile_bridge(files_dir, name):
@@ -587,8 +598,18 @@ def delete_profile(files_dir, name):
     p = bot.config_file(name)
     if p.exists():
         p.unlink()
+    # v4.2: hapus tab = config + state/log/ledger tab itu saja,
+    # tab lain utuh.
+    import shutil
+    runs = bot._runs_dir(name)
+    if runs.exists() and name != bot.DEFAULT_PROFILE:
+        shutil.rmtree(runs, ignore_errors=True)
+    try:
+        (Path(files_dir) / f"sync_cache_{name}.json").unlink()
+    except Exception:
+        pass
     bot._config_cache = None
-    return f"Profil {name} dihapus"
+    return f"Profil {name} dihapus (config+log tab itu saja)"
 
 def rename_profile(files_dir, old, new):
     bot = _bind(files_dir)
@@ -604,6 +625,16 @@ def rename_profile(files_dir, old, new):
     if not p.exists():
         return f"Profil '{old}' belum ada"
     p.rename(bot.config_file(new))
+    # v4.2: state/log/ledger ikut pindah nama tab, tidak yatim.
+    old_runs, new_runs = bot._runs_dir(old), bot._runs_dir(new)
+    if old_runs.exists() and not new_runs.exists():
+        new_runs.parent.mkdir(parents=True, exist_ok=True)
+        old_runs.rename(new_runs)
+    try:
+        (Path(files_dir) / f"sync_cache_{old}.json").rename(
+            Path(files_dir) / f"sync_cache_{new}.json")
+    except Exception:
+        pass
     if bot.active_profile() == old:
         bot.switch_profile(new)
     bot._config_cache = None
