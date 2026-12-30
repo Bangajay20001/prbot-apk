@@ -4536,6 +4536,74 @@ def _slot_fail_wait() -> float:
     return random.uniform(1.0, 3.0)
 
 
+# v4.3 jeda server pr.social antar ambil task = 3 detik (Ajayy
+# 2026-12-30). Kilat v4.1 menabraknya -> start 429 tanpa
+# retry_after -> handler lama menebak cooldown 60 menit.
+# Sekarang: lantai 3 dtk antar start, 429 tanpa retry_after
+# tunggu 3 dtk ambil lagi, BUKAN hourly_limit/cooldown persisten.
+_TASK_TAKE_GAP = 3.0
+_LAST_TASK_TAKE_TS = 0.0
+_PR429_STREAK = 0
+
+
+def _retry_after_seconds(data) -> float | None:
+    """retry_after server persis (detik/menit/header yang sudah
+    digabung http_json), None kalau server tidak kirim."""
+    if not isinstance(data, dict):
+        return None
+    for key, mult in (("retry_after_min", 60.0),
+                      ("retry_after", 1.0)):
+        v = data.get(key)
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            continue
+        if f > 0:
+            return f * mult
+    return None
+
+
+def _pr429_wait(data=None) -> tuple[float, bool]:
+    """(wait, dari_server) buat 429 start/fetch pr.social.
+    Ada retry_after -> hormati persis. Tidak ada -> jeda server
+    3 dtk; beruntun >=5x naik 10 dtk, >=7x 30 dtk."""
+    global _PR429_STREAK
+    ra = _retry_after_seconds(data)
+    if ra is not None:
+        return ra, True
+    _PR429_STREAK += 1
+    if _PR429_STREAK >= 7:
+        return 30.0, False
+    if _PR429_STREAK >= 5:
+        return 10.0, False
+    return _TASK_TAKE_GAP, False
+
+
+def _reset_pr429() -> None:
+    global _PR429_STREAK
+    _PR429_STREAK = 0
+
+
+def _enforce_task_take_gap(now: float | None = None) -> float:
+    """Tahan start berikutnya sampai >=3 dtk sesudah start/
+    api-check sebelumnya; tidur sisa jedanya saja. Return detik
+    yang ditunggu (buat tes)."""
+    global _LAST_TASK_TAKE_TS
+    now = time.time() if now is None else now
+    wait = _TASK_TAKE_GAP - (now - _LAST_TASK_TAKE_TS)
+    if _LAST_TASK_TAKE_TS and wait > 0:
+        _sleep_countdown(wait, "jeda server 3 detik antar ambil task")
+        now = time.time()
+    _LAST_TASK_TAKE_TS = now
+    return max(0.0, wait) if _LAST_TASK_TAKE_TS else 0.0
+
+
+def _mark_task_take() -> None:
+    """Catat api-check sebagai titik jeda ambil task berikutnya."""
+    global _LAST_TASK_TAKE_TS
+    _LAST_TASK_TAKE_TS = time.time()
+
+
 def min_gap() -> float:
     try:
         return max(60.0, float(os.environ.get("PRSOCIAL_MIN_GAP_SEC", 120)))
@@ -7156,11 +7224,17 @@ def _fetch_error_outcome(status):
             f"Setup ulang token pr.social, jangan tunggu kosong.")
         return 1, "pr_auth", 0.0, 0.0
     if outcome == "rate" or status == 429:
-        wait = float(_LAST_FETCH_INFO.get("retry_after") or 60)
-        wait = max(5.0, min(wait, 3600.0))
-        log(f"pr.social fetch 429 rate-limit, hormati "
-            f"Retry-After {int(wait)} detik")
-        return 2, "hourly_limit", 0.0, wait
+        # v4.3 fetch 429: retry_after server dihormati persis;
+        # tanpa itu jeda server 3 dtk lalu fetch lagi, bukan
+        # default 60 dtk/hourly_limit.
+        _ra = _LAST_FETCH_INFO.get("retry_after")
+        wait, dari_server = _pr429_wait(
+            {"retry_after": _ra} if _ra else None)
+        log(f"pr.social fetch 429, tunggu {wait:g} detik "
+            f"({'retry_after server' if dari_server else 'jeda server 3 detik'}) "
+            f"lalu fetch lagi")
+        return 2, ("hourly_limit" if dari_server
+                   else "slot_gone"), 0.0, wait
     if outcome == "network" or status == 0 or \
             int(status or 0) >= 500:
         log(f"pr.social tidak terjangkau (HTTP {status})")
@@ -7631,17 +7705,23 @@ def _run_one_ig_detail(action_want: str,
         # diterima); reset hanya sesudah GraphQL JSON sukses.
         log(f"ambil tugas id={task_id} action={action} "
             f"reward=${_reward(task)}")
+        # v4.3 lantai jeda server 3 dtk antar ambil task,
+        # termasuk percobaan start kandidat slot keduluan.
+        _enforce_task_take_gap()
         status, started = pr.start(task_id)
         if status == 429:
-            mins = started.get("retry_after_min") or \
-                (int(started["retry_after"]) // 60
-                 if str(started.get("retry_after") or "").isdigit()
-                 else 60)
-            mins = max(5, min(int(mins), 120))
-            set_cooldown(st, mins * 60, "pr.social hourly limit")
-            log(f"HOURLY_LIMIT, cooldown {mins} menit")
-            return 2, "hourly_limit", 0.0, float(mins) * 60
+            # v4.3 BUKAN hourly_limit 60 menit tebakan: ada
+            # retry_after hormati persis, tidak ada tunggu
+            # jeda server 3 dtk lalu ambil task lagi, tanpa
+            # set_cooldown persisten.
+            wait, dari_server = _pr429_wait(started)
+            log(f"start 429 pr.social, tunggu {wait:g} detik "
+                f"({'retry_after server' if dari_server else 'jeda server 3 detik'}) "
+                f"lalu ambil task lagi (bukan cooldown 60 menit)")
+            return 2, ("hourly_limit" if dari_server
+                       else "slot_gone"), 0.0, wait
         if _pr_response_ok(status, started, allow_task=True):
+            _reset_pr429()
             _start_ok = True
             break
         err = str(started.get("error") or "")
@@ -7898,6 +7978,7 @@ def _run_one_ig_detail(action_want: str,
                 _sleep_countdown(5.0, "jeda retry api-check")
             with spinner("api-check ke pr.social..."):
                 status, res = pr.api_check(task_id)
+                _mark_task_take()  # v4.3 jeda 3 dtk dari api-check
         except BaseException as e:
             if isinstance(e, KeyboardInterrupt):
                 log(f"api-check gagal ({type(e).__name__}: {e}) "
@@ -8388,7 +8469,10 @@ def cmd_auto(args) -> int:
     log(f"mode aksi: {_action_mode_label(mode)}"
         + (" (menimpa Tanpa like ON)" if mode == "like" and
            load_state().get("tanpa_like") else ""))
-    log(f"jeda antar tugas acak {lo}-{hi}s, "
+    _antar = _wait_ranges(lo)["antar"] if lo < 45 else (lo, hi)
+    log(f"jeda efektif antar tugas {_antar[0]:g}-{_antar[1]:g}s "
+        f"+ lantai jeda server 3s antar ambil task "
+        f"(preset {lo}-{hi}s), "
         f"{'tanpa batas' if not max_n else f'maks {max_n} tugas'}, "
         f"STOP berhenti bersih. Di Termux pakai termux-wake-lock "
         f"biar HP tidak tidur.")
